@@ -1,4 +1,4 @@
-import { ObjectType, Field, ID, Int } from '@nestjs/graphql';
+import { ObjectType, Field, ID, Int, GraphQLISODateTime } from '@nestjs/graphql';
 
 @ObjectType()
 export class Transaction {
@@ -41,11 +41,11 @@ export class Transaction {
   @Field({ nullable: true })
   toAmount?: string;
 
-  @Field()
-  createdAt: string;
+  @Field(() => GraphQLISODateTime)
+  createdAt: Date;
 
-  @Field()
-  updatedAt: string;
+  @Field(() => GraphQLISODateTime)
+  updatedAt: Date;
 }
 
 @ObjectType()

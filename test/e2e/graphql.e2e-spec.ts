@@ -148,13 +148,13 @@ describe('GraphQL (e2e)', () => {
       });
 
       await dataSource.query(
-        `INSERT INTO "transactions" ("userId", type, amount, status, "createdAt", "updatedAt")
-         VALUES ($1, 'DEPOSIT', 100, 'COMPLETED', NOW(), NOW())`,
+        `INSERT INTO "transactions" ("userId", type, amount, currency, status, "createdAt", "updatedAt")
+         VALUES ($1, 'DEPOSIT', 100, 'XLM', 'SUCCESS', NOW(), NOW())`,
         [owner.id],
       );
       await dataSource.query(
-        `INSERT INTO "transactions" ("userId", type, amount, status, "createdAt", "updatedAt")
-         VALUES ($1, 'DEPOSIT', 999, 'COMPLETED', NOW(), NOW())`,
+        `INSERT INTO "transactions" ("userId", type, amount, currency, status, "createdAt", "updatedAt")
+         VALUES ($1, 'DEPOSIT', 999, 'XLM', 'SUCCESS', NOW(), NOW())`,
         [other.id],
       );
 
@@ -169,16 +169,59 @@ describe('GraphQL (e2e)', () => {
 
       expect(token).toBeDefined();
 
-      const res = await gql('{ transactions(limit: 10) { id amount } }').set(
-        'Authorization',
-        `Bearer ${token}`,
-      );
+      const res = await gql(
+        '{ transactions(limit: 10) { transactions { id amount } total } }',
+      ).set('Authorization', `Bearer ${token}`);
 
       expect(res.body.errors).toBeUndefined();
-      const transactions = res.body.data.transactions;
+      const { transactions, total } = res.body.data.transactions;
       expect(Array.isArray(transactions)).toBe(true);
+      expect(total).toBe(1);
       expect(transactions.length).toBe(1);
       expect(Number(transactions[0].amount)).toBe(100);
+    });
+
+    it('serializes createdAt as an ISO-8601 DateTime string', async () => {
+      const owner = await seedTestUser(dataSource, {
+        email: 'gql-iso-dates@example.com',
+      });
+
+      const fixedCreatedAt = '2026-01-01T12:34:56.000Z';
+      await dataSource.query(
+        `INSERT INTO "transactions" ("userId", type, amount, currency, status, "createdAt", "updatedAt")
+         VALUES ($1, 'DEPOSIT', 50, 'XLM', 'SUCCESS', $2, $2)`,
+        [owner.id, fixedCreatedAt],
+      );
+
+      const login = await request(httpServer)
+        .post('/auth/login')
+        .send({
+          email: 'gql-iso-dates@example.com',
+          password: 'TestPassword123!',
+        });
+
+      const token =
+        login.body?.accessToken ||
+        login.body?.access_token ||
+        login.body?.token;
+
+      expect(token).toBeDefined();
+
+      const res = await gql(
+        '{ transactions { transactions { createdAt updatedAt } } }',
+      ).set('Authorization', `Bearer ${token}`);
+
+      expect(res.body.errors).toBeUndefined();
+      const createdAt = res.body.data.transactions.transactions[0].createdAt;
+      const updatedAt = res.body.data.transactions.transactions[0].updatedAt;
+
+      expect(createdAt).toBe(fixedCreatedAt);
+      expect(updatedAt).toMatch(
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+      );
+      expect(Number.isNaN(Date.parse(createdAt))).toBe(false);
+      // Regression: graphql 17 GraphQLString.serialize(Date) yields epoch ms.
+      expect(createdAt).not.toMatch(/^\d+$/);
     });
   });
 });

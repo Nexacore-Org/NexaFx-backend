@@ -31,11 +31,13 @@
 - [ ] Verify user permissions for scheduled job user
 
 ### Configuration
-- [ ] [ ] Set `STELLAR_HORIZON_URL` environment variable
-- [ ] [ ] Set `STELLAR_NETWORK` environment variable
-- [ ] [ ] Verify `DB_*` environment variables
-- [ ] [ ] Check `NODE_ENV` is set to 'production' for production deployment
-- [ ] [ ] Verify all required environment variables are documented
+- [ ] Set `STELLAR_HORIZON_URL` environment variable
+- [ ] Set `STELLAR_NETWORK` environment variable
+- [ ] Verify `DB_*` environment variables
+- [ ] Check `NODE_ENV` is set to 'production' for production deployment
+- [ ] Set `CRON_SHUTDOWN_GRACE_MS` (optional, default `25000` ms) below your orchestrator's `terminationGracePeriodSeconds`
+- [ ] Configure Kubernetes `terminationGracePeriodSeconds` >= `45` (minimum `35` when using the default `25000` ms cron grace timeout) so `SIGTERM` graceful shutdown can drain HTTP requests, in-flight cron jobs, BullMQ workers, TypeORM pools, and Redis connections before `SIGKILL`
+- [ ] Verify all required environment variables are documented
 - [ ] [ ] Create `.env.production` file with all required variables
 - [ ] [ ] Never commit `.env.production` to version control
 - [ ] [ ] Use secure environment variable management (Vercel, AWS Secrets Manager, etc.)

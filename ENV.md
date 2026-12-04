@@ -61,6 +61,15 @@ QUEUE_DASHBOARD_PASSWORD=change-me-in-production
 - Both `QUEUE_DASHBOARD_USER` and `QUEUE_DASHBOARD_PASSWORD` must be set to enable the dashboard
 - If either is unset, the dashboard is disabled entirely (fail-closed)
 
+### Graceful Shutdown Configuration
+```env
+CRON_SHUTDOWN_GRACE_MS=25000
+```
+
+**Important**:
+- `CRON_SHUTDOWN_GRACE_MS` (optional, default `25000` ms) controls how long `ScheduledJobsService.onApplicationShutdown` waits for in-flight cron jobs to finish after `SIGTERM`/`SIGINT`.
+- In Kubernetes, set `terminationGracePeriodSeconds` to at least `10`–`15` seconds above `CRON_SHUTDOWN_GRACE_MS` (recommended `terminationGracePeriodSeconds: 45` or `60` with the default `25000` ms; or `CRON_SHUTDOWN_GRACE_MS=20000` if keeping the default `30`s `terminationGracePeriodSeconds`) so BullMQ worker draining and Redis `quit()` finish before `SIGKILL`.
+
 ## Production Requirements
 
 In production (`NODE_ENV=production`), the following variables **MUST** be set or the application will fail to start:

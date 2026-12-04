@@ -30,9 +30,16 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async onModuleDestroy() {
-    if (this.client) {
-      await this.client.quit();
+  async onModuleDestroy(): Promise<void> {
+    if (this.client && this.client.status !== 'end') {
+      this.logger.log('onModuleDestroy: closing Redis connection');
+      await this.client.quit().catch((error: unknown) => {
+        this.logger.warn(
+          `Failed to close Redis connection cleanly: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
     }
   }
 

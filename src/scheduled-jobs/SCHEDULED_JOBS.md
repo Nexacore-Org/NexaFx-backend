@@ -247,12 +247,20 @@ The Stellar Horizon API has rate limits. Current schedule (2-5 minute intervals)
 - 2-minute interval = 720 requests/day per transaction type
 - Safe for most deployments
 
-### 3. Timeout Handling
+### 3. Timeout Handling & Graceful Shutdown
 
 Each operation has proper timeout handling:
 - Stellar API calls timeout after 180 seconds
 - Database operations use connection pool
 - No memory leaks from hanging promises
+
+On `SIGTERM` / `SIGINT` (via `app.enableShutdownHooks()` in `src/main.ts`):
+- `ScheduledJobsService` stops registered cron jobs in `SchedulerRegistry` and skips new invocations while shutting down.
+- In-flight cron runs (including `reconcilePendingTransactions`, which releases any remaining unprocessed `processingLockedAt` locks before breaking out of its loop) are awaited in `onApplicationShutdown` up to `CRON_SHUTDOWN_GRACE_MS` (default `25000` ms).
+- BullMQ workers and Redis connections are closed cleanly during Nest lifecycle teardown.
+
+**Kubernetes `terminationGracePeriodSeconds` expectation:**
+- Set `terminationGracePeriodSeconds` to at least `45` seconds (and always at least `10`–`15` seconds higher than `CRON_SHUTDOWN_GRACE_MS`, e.g. `CRON_SHUTDOWN_GRACE_MS=25000` with `terminationGracePeriodSeconds: 45` or `60`; if using Kubernetes's default `30`, set `CRON_SHUTDOWN_GRACE_MS=20000`) so the pod does not receive `SIGKILL` before cron draining, BullMQ worker closure, and `Redis.quit()` complete.
 
 ## Troubleshooting
 

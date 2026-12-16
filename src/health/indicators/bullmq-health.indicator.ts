@@ -1,5 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import Redis from 'ioredis';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { EMAIL_QUEUE } from '../../modules/queues/queue.constants';
 
 export interface BullMQHealthResult {
   status: 'up' | 'down' | 'not_configured';
@@ -10,19 +12,15 @@ export interface BullMQHealthResult {
 /**
  * BullMQ health indicator.
  *
- * BullMQ queues run on top of Redis.  Rather than importing every
- * queue definition, this indicator pings the Redis instance that
- * backs the queues (configured via `BULLMQ_REDIS_URL`, falling back
- * to `REDIS_URL`).  A reachable Redis means the queue transport is
- * alive; a deep queue is *not* the same failure mode as a broken
- * connection.
+ * BullMQ queues run on top of Redis.  Rather than opening a new connection,
+ * this indicator pings the connection already owned by the registered queue.
  */
 @Injectable()
 export class BullMQHealthIndicator {
   private readonly logger = new Logger(BullMQHealthIndicator.name);
   private readonly timeoutMs: number;
 
-  constructor() {
+  constructor(@InjectQueue(EMAIL_QUEUE) private readonly queue: Queue) {
     this.timeoutMs = parseInt(
       process.env.HEALTH_BULLMQ_TIMEOUT_MS ?? '3000',
       10,
@@ -30,56 +28,40 @@ export class BullMQHealthIndicator {
   }
 
   async isHealthy(): Promise<BullMQHealthResult> {
-    const redisUrl = process.env.BULLMQ_REDIS_URL ?? process.env.REDIS_URL;
-
-    if (!redisUrl) {
+    if (!this.queue) {
       return {
         status: 'not_configured',
-        message:
-          'BULLMQ_REDIS_URL and REDIS_URL not set — skipping BullMQ health check',
+        message: 'BullMQ queue connection is not available',
       };
     }
 
-    let client: Redis | null = null;
-
-    try {
-      client = new Redis(redisUrl, {
-        connectTimeout: this.timeoutMs,
-        enableReadyCheck: true,
-        maxRetriesPerRequest: 0,
-        lazyConnect: true,
+    const withTimeout = <T>(promise: Promise<T>, message: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(message)), this.timeoutMs);
+        promise.then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        );
       });
 
-      const start = Date.now();
-      await Promise.race([
-        client.connect(),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `BullMQ Redis connection timed out after ${this.timeoutMs}ms`,
-                ),
-              ),
-            this.timeoutMs,
-          ),
-        ),
-      ]);
+    const start = Date.now();
 
-      const pong = await Promise.race([
+    try {
+      const client = await withTimeout(
+        this.queue.client as Promise<{ ping: () => Promise<string> }>,
+        `BullMQ Redis connection timed out after ${this.timeoutMs}ms`,
+      );
+
+      const pong = await withTimeout(
         client.ping(),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `BullMQ Redis PING timed out after ${this.timeoutMs}ms`,
-                ),
-              ),
-            this.timeoutMs,
-          ),
-        ),
-      ]);
+        `BullMQ Redis PING timed out after ${this.timeoutMs}ms`,
+      );
 
       const responseTimeMs = Date.now() - start;
 
@@ -98,14 +80,6 @@ export class BullMQHealthIndicator {
         status: 'down',
         message: error.message,
       };
-    } finally {
-      if (client) {
-        try {
-          await client.quit();
-        } catch {
-          // Ignore errors during cleanup
-        }
-      }
     }
   }
 }

@@ -53,7 +53,7 @@ export class AddMissingTablesAndColumns1765000000000 implements MigrationInterfa
           { name: 'name', type: 'varchar', isNullable: false },
           { name: 'entity', type: 'varchar', isNullable: false },
           { name: 'filters', type: 'jsonb', isNullable: true },
-          { name: 'columns', type: 'text', array: true, isNullable: true },
+          { name: 'columns', type: 'text', isArray: true, isNullable: true },
           { name: 'createdAt', type: 'timestamp', default: 'now()' },
           { name: 'updatedAt', type: 'timestamp', default: 'now()' },
         ],

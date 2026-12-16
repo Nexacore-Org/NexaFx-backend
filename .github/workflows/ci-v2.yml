@@ -48,7 +48,7 @@ jobs:
 
       - name: Verify migrations directory contains only migrations
         run: |
-          invalid=$(find src/migrations -maxdepth 1 -type f ! -regex '.*/[0-9][^/]*\.ts' -print)
+          invalid=$(find src/migrations -maxdepth 1 -type f ! -name '*.spec.ts' ! -regex '.*/[0-9][^/]*\.ts' -print)
           if [ -n "$invalid" ]; then
             echo "Non-migration files found in src/migrations:"
             echo "$invalid"

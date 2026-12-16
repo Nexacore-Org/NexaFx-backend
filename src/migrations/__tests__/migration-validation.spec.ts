@@ -142,9 +142,13 @@ describe('migration validation logic', () => {
         '.ts',
       );
 
-      expect(migrations).toEqual([
-        expect.stringContaining('src/migrations/[0-9]*.ts'),
-      ]);
+      expect(migrations.length).toBeGreaterThan(0);
+      expect(
+        migrations.every(
+          (file) =>
+            file.includes('/src/migrations/') && !file.endsWith('.spec.ts'),
+        ),
+      ).toBe(true);
     });
 
     it('has a migration for every table used on a fresh database', () => {

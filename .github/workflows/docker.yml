@@ -36,8 +36,11 @@ jobs:
 
       - name: Verify built image starts
         run: |
-          VERSION_OUTPUT=$(docker run --rm app:${{ github.sha }} --version)
+          VERSION_OUTPUT=$(docker run --rm app:${{ github.sha }} node dist/main --version)
+          EXPECTED_VERSION=$(node -p "require('./package.json').version")
+          echo "App version: $VERSION_OUTPUT"
           test -n "$VERSION_OUTPUT"
+          test "$VERSION_OUTPUT" = "$EXPECTED_VERSION"
 
       - name: Scan image for vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

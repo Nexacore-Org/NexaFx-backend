@@ -21,6 +21,7 @@ import PDFDocument from 'pdfkit';
 import { ConfigService } from '@nestjs/config';
 import Mailgun from 'mailgun.js';
 import FormData from 'form-data';
+import { sanitizeSpreadsheetCell } from '../common/utils/csv.util';
 
 @Injectable()
 export class ReceiptsService {
@@ -614,18 +615,6 @@ If you have any questions about this transaction, please contact our support tea
     res.end();
   }
   public sanitizeSpreadsheetCell(value: any): any {
-    if (typeof value !== 'string') {
-      return value;
-    }
-
-    const trimmed = value.trim();
-    const dangerousChars = ['=', '+', '-', '@', '\t', '\r'];
-
-    if (dangerousChars.some((char) => trimmed.startsWith(char))) {
-      return `'${value}`;
-    }
-
-    return value;
+    return sanitizeSpreadsheetCell(value);
   }
-
 }

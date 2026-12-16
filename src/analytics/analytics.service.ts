@@ -11,6 +11,7 @@ import { Repository, DataSource, In, Between, MoreThanOrEqual } from 'typeorm';
 import Decimal from 'decimal.js';
 import * as fastCsv from 'fast-csv';
 import * as PDFDocument from 'pdfkit';
+import { sanitizeSpreadsheetCell } from '../common/utils/csv.util';
 
 import {
   Transaction,
@@ -470,16 +471,16 @@ export class AnalyticsService {
         const catId = tx.metadata?.categoryId;
         const cat = catId ? categoryMap.get(catId) : null;
         csvStream.write({
-          id: tx.id,
-          type: tx.type,
+          id: sanitizeSpreadsheetCell(tx.id),
+          type: sanitizeSpreadsheetCell(tx.type),
           amount: tx.amount,
-          currency: tx.currency,
-          status: tx.status,
-          category: cat?.name || 'Uncategorized',
-          categoryIcon: cat?.icon || '',
-          counterparty: tx.metadata?.counterparty || '',
+          currency: sanitizeSpreadsheetCell(tx.currency),
+          status: sanitizeSpreadsheetCell(tx.status),
+          category: sanitizeSpreadsheetCell(cat?.name || 'Uncategorized'),
+          categoryIcon: sanitizeSpreadsheetCell(cat?.icon || ''),
+          counterparty: sanitizeSpreadsheetCell(tx.metadata?.counterparty || ''),
           date: tx.createdAt.toISOString(),
-          txHash: tx.txHash || '',
+          txHash: sanitizeSpreadsheetCell(tx.txHash || ''),
           fee: tx.feeAmount || '0',
         });
       }

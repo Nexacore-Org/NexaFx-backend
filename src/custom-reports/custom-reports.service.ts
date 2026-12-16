@@ -9,6 +9,7 @@ import {
   CustomReportDefinition,
   ReportEntityTarget,
 } from './entities/custom-report-definition.entity';
+import { sanitizeSpreadsheetCell } from '../common/utils/csv.util';
 
 @Injectable()
 export class CustomReportsService {
@@ -145,9 +146,18 @@ export class CustomReportsService {
     columns: string[],
     rows: Record<string, unknown>[],
   ): string {
-    const header = columns.join(',');
+    const escapeCell = (value: unknown): string => {
+      const sanitized = sanitizeSpreadsheetCell(value);
+      const raw = sanitized === null || sanitized === undefined ? '' : String(sanitized);
+      if (/[",\n\r]/.test(raw) || /^\s|\s$/.test(raw)) {
+        return `"${raw.replace(/"/g, '""')}"`;
+      }
+      return raw;
+    };
+
+    const header = columns.map(escapeCell).join(',');
     const body = rows.map((row) =>
-      columns.map((col) => JSON.stringify(row[col] ?? '')).join(','),
+      columns.map((col) => escapeCell(row[col])).join(','),
     );
     return [header, ...body].join('\n');
   }

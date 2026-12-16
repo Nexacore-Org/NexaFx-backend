@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { RedisHealthIndicator } from './indicators/redis-health.indicator';
 import { StellarHealthIndicator } from './indicators/stellar-health.indicator';
 import { BullMQHealthIndicator } from './indicators/bullmq-health.indicator';
+import { MailgunHealthIndicator } from './indicators/mailgun-health.indicator';
 
 @Injectable()
 export class HealthService {
@@ -13,6 +14,7 @@ export class HealthService {
     private readonly redisHealthIndicator: RedisHealthIndicator,
     private readonly stellarHealthIndicator: StellarHealthIndicator,
     private readonly bullmqHealthIndicator: BullMQHealthIndicator,
+    private readonly mailgunHealthIndicator: MailgunHealthIndicator,
   ) {}
 
   /* ------------------------------------------------------------------ */
@@ -31,12 +33,13 @@ export class HealthService {
   /* ------------------------------------------------------------------ */
 
   async checkReadiness() {
-    const [dbStatus, redisStatus, stellarStatus, bullmqStatus] =
+    const [dbStatus, redisStatus, stellarStatus, bullmqStatus, mailgunStatus] =
       await Promise.all([
         this.checkDatabase(),
         this.redisHealthIndicator.isHealthy(),
         this.stellarHealthIndicator.isHealthy(),
         this.bullmqHealthIndicator.isHealthy(),
+        this.checkMailgun(),
       ]);
 
     // A dependency that is "not_configured" does NOT block readiness —
@@ -54,15 +57,19 @@ export class HealthService {
       bullmqStatus.status !== 'down';
 
     const degraded =
-      stellarStatus.status === 'down' || redisStatus.status === 'down';
+      stellarStatus.status === 'down' ||
+      mailgunStatus === 'down' ||
+      redisStatus.status === 'down';
 
     const body = {
       status: criticalReady ? ('ok' as const) : ('error' as const),
+      degraded,
       details: {
         database: dbStatus,
         redis: redisStatus.status,
         stellar: stellarStatus.status,
         bullmq: bullmqStatus.status,
+        mailgun: mailgunStatus,
       },
     };
 
@@ -84,6 +91,16 @@ export class HealthService {
   /* ------------------------------------------------------------------ */
   /*  Private helpers                                                    */
   /* ------------------------------------------------------------------ */
+
+  private async checkMailgun(): Promise<'up' | 'down'> {
+    try {
+      const result = await this.mailgunHealthIndicator.isHealthy('mailgun');
+      const detail = (result as Record<string, { status?: string }>).mailgun;
+      return detail?.status === 'up' ? 'up' : 'down';
+    } catch {
+      return 'down';
+    }
+  }
 
   private async checkDatabase(): Promise<string> {
     const timeoutMs = parseInt(process.env.HEALTH_DB_TIMEOUT_MS ?? '3000', 10);

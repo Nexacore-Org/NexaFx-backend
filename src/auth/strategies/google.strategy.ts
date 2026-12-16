@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
-import { Strategy, Profile } from 'passport-google-oauth20';
+import { Strategy, Profile, StrategyOptions } from 'passport-google-oauth20';
 import { AuthService } from '../auth.service';
 import { OAuthProvider } from '../entities/oauth-account.entity';
 import { RedisOAuthStateStore } from './redis-oauth-state.store';
@@ -13,13 +13,14 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
     private readonly authService: AuthService,
     stateStore: RedisOAuthStateStore,
   ) {
-    super({
+    const options: StrategyOptions & { store: RedisOAuthStateStore } = {
       clientID: configService.get<string>('GOOGLE_CLIENT_ID')!,
       clientSecret: configService.get<string>('GOOGLE_CLIENT_SECRET')!,
       callbackURL: configService.get<string>('GOOGLE_CALLBACK_URL')!,
       scope: ['email', 'profile'],
       store: stateStore,
-    });
+    };
+    super(options);
   }
 
   async validate(

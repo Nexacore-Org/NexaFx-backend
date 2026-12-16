@@ -33,13 +33,13 @@ export class DropPasswordHash20261017001000 implements MigrationInterface {
       `UPDATE "users" SET "password" = '' WHERE "password" IS NULL`,
     );
     await queryRunner.query(
-      `ALTER TABLE "users" ALTER COLUMN "password" SET NOT NULL`,
-    );
-    await queryRunner.query(
       `ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "passwordHash" character varying(255)`,
     );
     await queryRunner.query(
       `UPDATE "users" SET "passwordHash" = "password" WHERE "passwordHash" IS NULL`,
+    );
+    await queryRunner.query(
+      `ALTER TABLE "users" ALTER COLUMN "password" SET NOT NULL`,
     );
   }
 }

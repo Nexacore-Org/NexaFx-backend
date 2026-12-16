@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { config } from 'dotenv';
+import { existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 
 config();
@@ -24,10 +25,23 @@ export function buildGlobPaths(
 ): { entities: string[]; migrations: string[] } {
   // Normalise separators: glob matchers expect forward slashes.
   const root = join(databaseDir, '..').split('\\').join('/');
+  const migrationsDir = `${root}/migrations`;
+
+  // List migration files explicitly so numbered *.spec.ts files can never be
+  // picked up by the TypeORM CLI in source or compiled builds.
+  let migrations: string[] = [];
+  if (existsSync(migrationsDir)) {
+    const suffix = extension.replace('.', '\\.');
+    const filePattern = new RegExp(`^[0-9].*${suffix}$`);
+    migrations = readdirSync(migrationsDir)
+      .filter((file) => filePattern.test(file) && !file.includes('.spec.'))
+      .sort()
+      .map((file) => `${migrationsDir}/${file}`);
+  }
 
   return {
     entities: [`${root}/**/*.entity${extension}`],
-    migrations: [`${root}/migrations/[0-9]*${extension}`],
+    migrations,
   };
 }
 

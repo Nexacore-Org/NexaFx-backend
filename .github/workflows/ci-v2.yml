@@ -264,14 +264,15 @@ jobs:
     name: CI Success
     runs-on: ubuntu-latest
     if: always()
-    needs: [build-and-test, e2e-tests, validate-migrations]
+    needs: [build-and-test, e2e-tests, validate-migrations, workflow-lint]
 
     steps:
       - name: Verify required jobs succeeded
         run: |
           if [ "${{ needs.build-and-test.result }}" != "success" ] ||
              [ "${{ needs.e2e-tests.result }}" != "success" ] ||
-             [ "${{ needs.validate-migrations.result }}" != "success" ]; then
+             [ "${{ needs.validate-migrations.result }}" != "success" ] ||
+             [ "${{ needs.workflow-lint.result }}" != "success" ]; then
             echo "One or more required CI jobs did not succeed"
             exit 1
           fi

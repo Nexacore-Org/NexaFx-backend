@@ -15,7 +15,7 @@ jobs:
         with:
           fetch-depth: 0
 
-- name: Calculate PR size
+      - name: Calculate PR size
         id: calc_size
         run: |
           # Count added lines only. Deletions are what reviewers want least to

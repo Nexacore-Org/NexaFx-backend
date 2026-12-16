@@ -1,7 +1,7 @@
 ﻿import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
-import { Strategy, Profile } from 'passport-github2';
+import { Strategy, Profile, StrategyOptions } from 'passport-github2';
 import { AuthService } from '../auth.service';
 import { OAuthProvider } from '../entities/oauth-account.entity';
 import { RedisOAuthStateStore } from './redis-oauth-state.store';
@@ -13,15 +13,14 @@ export class GithubStrategy extends PassportStrategy(Strategy, 'github') {
     private readonly authService: AuthService,
     stateStore: RedisOAuthStateStore,
   ) {
-    super({
+    const options: StrategyOptions & { store: RedisOAuthStateStore } = {
       clientID: configService.get<string>('GITHUB_CLIENT_ID')!,
       clientSecret: configService.get<string>('GITHUB_CLIENT_SECRET')!,
       callbackURL: configService.get<string>('GITHUB_CALLBACK_URL')!,
       scope: ['user:email'],
       store: stateStore,
-    });
-      state: true,
-    } as any);
+    };
+    super(options);
   }
 
   async validate(

@@ -6,20 +6,31 @@ import {
   Patch,
   Body,
   Param,
+  Query,
   Request,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiBody,
   ApiOperation,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
 import { RateAlertsService } from './rate-alerts.service';
 import { CreateRateAlertDto } from './dto/create-rate-alert.dto';
+import { ListRateAlertsDto } from './dto/list-rate-alert.dto';
 import { RateAlertResponseDto } from './dto/rate-alert-response.dto';
+
+export interface PaginatedRateAlertsDto {
+  data: RateAlertResponseDto[];
+  total: number;
+  page: number;
+  limit: number;
+}
 
 @ApiTags('Rate Alerts')
 @ApiBearerAuth('access-token')
@@ -43,16 +54,18 @@ export class RateAlertsController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'Get all alerts for authenticated user' })
+  @ApiOperation({ summary: 'Get paginated alerts for authenticated user' })
+  @ApiQuery({ name: 'page', required: false, type: Number })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiResponse({
     status: 200,
     description: 'Rate alerts retrieved successfully',
-    type: [RateAlertResponseDto],
   })
   async getMyAlerts(
     @Request() req: { user: { userId: string } },
-  ): Promise<RateAlertResponseDto[]> {
-    return this.rateAlertsService.getUserAlerts(req.user.userId);
+    @Query() query: ListRateAlertsDto,
+  ): Promise<PaginatedRateAlertsDto> {
+    return this.rateAlertsService.getUserAlerts(req.user.userId, query);
   }
 
   @Patch(':id/reset')
@@ -67,7 +80,7 @@ export class RateAlertsController {
   })
   async resetAlert(
     @Request() req: { user: { userId: string } },
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ): Promise<RateAlertResponseDto> {
     return this.rateAlertsService.resetAlert(req.user.userId, id);
   }
@@ -87,7 +100,7 @@ export class RateAlertsController {
   })
   async deleteAlert(
     @Request() req: { user: { userId: string } },
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ): Promise<{ success: boolean }> {
     await this.rateAlertsService.deleteAlert(req.user.userId, id);
     return { success: true };

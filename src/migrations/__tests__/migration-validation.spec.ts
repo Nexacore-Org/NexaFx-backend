@@ -528,3 +528,61 @@ describe('AddMissingIndexes1715421500000', () => {
     expect(kycIndex?.columns).toBe('"userId"');
   });
 });
+
+// ---------------------------------------------------------------------------
+// #1724 — notifications_type_enum coverage
+// ---------------------------------------------------------------------------
+
+import { NotificationType } from '../../notifications/enum/notificationType.enum';
+
+describe('notifications_type_enum migration coverage', () => {
+  /**
+   * Collect every enum value explicitly listed in migration files for the
+   * notifications_type_enum type. This catches cases where a new NotificationType
+   * member is added to the application enum without a corresponding migration.
+   */
+  function collectEnumValuesFromMigrations(): Set<string> {
+    const migrationsDir = path.resolve(__dirname, '..');
+    const values = new Set<string>();
+
+    // Initial values seeded by CreateNotifications and AddNotificationDeepLinks migrations.
+    const seed = [
+      'TRANSACTION', 'KYC', 'RATE_ALERT', 'SYSTEM',
+      'KYC_APPROVED', 'KYC_REJECTED', 'RATE_ALERT_TRIGGERED',
+      'ESCROW_FUNDED', 'ESCROW_RELEASED', 'ESCROW_DISPUTED',
+      'VAULT_MATURITY', 'SUPPORT_TICKET_UPDATE', 'SECURITY_ALERT',
+      'LOAN_REPAYMENT_DUE', 'STAKING_UNLOCK',
+    ];
+    seed.forEach((v) => values.add(v));
+
+    const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.ts'));
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+      // Match: ADD VALUE IF NOT EXISTS 'VALUE'
+      const matches = content.matchAll(
+        /ADD\s+VALUE\s+IF\s+NOT\s+EXISTS\s+'([A-Z_]+)'/g,
+      );
+      for (const match of matches) {
+        values.add(match[1]);
+      }
+    }
+
+    return values;
+  }
+
+  it('every NotificationType value has a corresponding migrations entry', () => {
+    const covered = collectEnumValuesFromMigrations();
+    const missing = Object.values(NotificationType).filter(
+      (v) => !covered.has(v),
+    );
+
+    if (missing.length > 0) {
+      throw new Error(
+        `The following NotificationType values have no ADD VALUE migration: ${missing.join(', ')}. ` +
+          'Add them to a new migration with ALTER TYPE notifications_type_enum ADD VALUE IF NOT EXISTS.',
+      );
+    }
+
+    expect(missing).toHaveLength(0);
+  });
+});

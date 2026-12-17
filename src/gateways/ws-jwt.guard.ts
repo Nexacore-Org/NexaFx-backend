@@ -24,7 +24,11 @@ export class WsJwtGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const client: Socket = context.switchToWs().getClient();
-    const token = client.handshake.auth?.token;
+    const rawToken = client.handshake.auth?.token as string | undefined;
+    // Normalise: strip 'Bearer ' prefix if present, matching NotificationsGateway
+    const token = rawToken?.startsWith('Bearer ')
+      ? rawToken.slice(7)
+      : rawToken;
 
     if (!token) {
       client.emit('401', { message: 'Unauthorized' });

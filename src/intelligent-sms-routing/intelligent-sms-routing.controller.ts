@@ -9,8 +9,11 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { IntelligentSmsRoutingService } from './intelligent-sms-routing.service';
+import { CreateSmsRouteDto } from './dto/create-sms-route.dto';
+import { UpdateSmsRouteDto } from './dto/update-sms-route.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -35,8 +38,8 @@ export class IntelligentSmsRoutingController {
     summary: 'Create a new SMS provider routing rule (Admin only)',
   })
   @ApiResponse({ status: 201, description: 'SMS route created successfully' })
-  async createRoute(@Body() body: any) {
-    return this.service.createRoute(body);
+  async createRoute(@Body() dto: CreateSmsRouteDto) {
+    return this.service.createRoute(dto);
   }
 
   @Get('routes')
@@ -49,14 +52,17 @@ export class IntelligentSmsRoutingController {
   @ApiOperation({
     summary: 'Update an existing SMS provider routing rule (Admin only)',
   })
-  async updateRoute(@Param('id') id: string, @Body() body: any) {
-    return this.service.updateRoute(id, body);
+  async updateRoute(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateSmsRouteDto,
+  ) {
+    return this.service.updateRoute(id, dto);
   }
 
   @Delete('routes/:id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete an SMS provider routing rule (Admin only)' })
-  async deleteRoute(@Param('id') id: string) {
+  async deleteRoute(@Param('id', ParseUUIDPipe) id: string) {
     await this.service.deleteRoute(id);
   }
 }

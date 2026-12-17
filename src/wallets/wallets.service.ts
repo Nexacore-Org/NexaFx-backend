@@ -197,26 +197,7 @@ export class WalletsService {
    *
    * @throws NotFoundException when an explicit walletId is not found.
    * @throws BadRequestException when the resolved wallet is watch-only.
-    const existing = await this.walletRepository.findOne({
-      where: { userId, currency: 'XLM', archivedAt: IsNull() },
-    });
-    if (existing) {
-      return;
-    }
-
-    const defaultWallet = this.walletRepository.create({
-      userId,
-      currency: 'XLM',
-      balance: '0.00000000',
-      isDefault: true,
-      publicKey,
-      encryptedSecretKey,
-      label: 'Primary',
-      network: this.getNetwork(),
-    });
-
-    await this.walletRepository.save(defaultWallet);
-  }
+   */
 
   /**
    * Resolves the wallet context for Stellar blockchain transactions, ensuring
@@ -290,6 +271,7 @@ export class WalletsService {
     const withBalances = await Promise.all(
       wallets.map(async (w) => {
         let balances: WalletBalanceResult[] = [];
+        let balanceError: string | null = null;
         if (w.publicKey) {
           try {
             balances = await this.stellarService.getWalletBalances(w.publicKey);
@@ -306,7 +288,7 @@ export class WalletsService {
           label: w.label,
           isDefault: w.isDefault,
           isWatchOnly: !w.encryptedSecretKey,
-          balanceError: null,
+          balanceError,
           network: w.network,
           createdAt: w.createdAt,
           updatedAt: w.updatedAt,
@@ -458,13 +440,9 @@ export class WalletsService {
       // Keep the User row in sync so legacy code still works.
       const userUpdate: Partial<User> = {
         walletPublicKey: target.publicKey as string,
+        walletSecretKeyEncrypted: target.encryptedSecretKey ?? null,
       };
-      if (target.encryptedSecretKey != null) {
-        userUpdate.walletSecretKeyEncrypted = target.encryptedSecretKey;
-      }
-      if (Object.keys(userUpdate).length > 0) {
-        await manager.getRepository(User).update(userId, userUpdate);
-      }
+      await manager.getRepository(User).update(userId, userUpdate);
     });
 
     this.logger.log(`Set wallet ${walletId} as default for user ${userId}`);

@@ -29,6 +29,7 @@ import {
   LedgerEntry,
 } from '../../ledger/entities/ledger-entry.entity';
 import { LedgerService } from '../../ledger/services/ledger.service';
+import { BalanceService } from '../../balances/balance.service';
 
 @Injectable()
 export class TransactionReversalService {
@@ -43,6 +44,7 @@ export class TransactionReversalService {
     private readonly notificationsService: NotificationsService,
     private readonly configService: ConfigService,
     private readonly ledgerService: LedgerService,
+    private readonly balanceService: BalanceService,
   ) {
     this.maxReversalAgeDays =
       this.configService.get<number>('REVERSAL_MAX_AGE_DAYS') ?? 90;
@@ -380,27 +382,14 @@ export class TransactionReversalService {
       );
     }
 
-    const user = await manager.findOne(User, {
-      where: { id: userId },
-      lock: { mode: 'pessimistic_write' },
-    });
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
-    const balances = { ...(user.balances ?? {}) };
     for (const [currency, adjustment] of adjustments) {
-      const balance = new Decimal(balances[currency]?.toString() ?? '0');
-      const updatedBalance = balance.plus(adjustment);
-      if (updatedBalance.isNegative()) {
-        throw new UnprocessableEntityException(
-          `Insufficient ${currency} balance to reverse this transaction`,
-        );
+      if (adjustment.isZero()) continue;
+      if (adjustment.isPositive()) {
+        await this.balanceService.credit(userId, currency, adjustment, manager);
+      } else {
+        await this.balanceService.debit(userId, currency, adjustment.abs(), manager);
       }
-      balances[currency] = updatedBalance.toNumber();
     }
-    user.balances = balances;
-    await manager.save(User, user);
   }
 
   private describeReversalImpact(tx: Transaction): string {

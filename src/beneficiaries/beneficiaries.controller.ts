@@ -9,6 +9,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -67,7 +68,7 @@ export class BeneficiariesController {
   @ApiResponse({ status: 404, description: 'Beneficiary not found' })
   async update(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() dto: UpdateBeneficiaryDto,
   ) {
     return this.beneficiariesService.updateBeneficiary(user.userId, id, dto);
@@ -83,7 +84,7 @@ export class BeneficiariesController {
   @ApiResponse({ status: 404, description: 'Beneficiary not found' })
   async remove(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
     return this.beneficiariesService.deleteBeneficiary(user.userId, id);
   }
@@ -97,7 +98,7 @@ export class BeneficiariesController {
   @ApiResponse({ status: 404, description: 'Beneficiary not found' })
   async setDefault(
     @CurrentUser() user: CurrentUserPayload,
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
     return this.beneficiariesService.setDefault(user.userId, id);
   }

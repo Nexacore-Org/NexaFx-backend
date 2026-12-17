@@ -34,24 +34,22 @@ describe('POST /transactions/deposit – DTO validation', () => {
     }
   }
 
-  it('passes with all required fields present', async () => {
+  it('passes with required fields present', async () => {
     const errors = await validate({
       amount: 100,
       currency: 'XLM',
-      sourceAddress: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
     });
     expect(errors).toHaveLength(0);
   });
 
-  it('returns 400 with field-level error when sourceAddress is missing', async () => {
+  it('allows omitting deprecated sourceAddress', async () => {
     const errors = await validate({ amount: 100, currency: 'XLM' });
-    expect(errors.some((m) => m.includes('sourceAddress'))).toBe(true);
+    expect(errors).toHaveLength(0);
   });
 
   it('returns 400 with field-level error when amount is missing', async () => {
     const errors = await validate({
       currency: 'XLM',
-      sourceAddress: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
     });
     expect(errors.some((m) => m.includes('amount'))).toBe(true);
   });
@@ -59,14 +57,13 @@ describe('POST /transactions/deposit – DTO validation', () => {
   it('returns 400 with field-level error when currency is missing', async () => {
     const errors = await validate({
       amount: 100,
-      sourceAddress: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
     });
     expect(errors.some((m) => m.includes('currency'))).toBe(true);
   });
 
-  it('returns 400 for all three fields when body is empty', async () => {
+  it('returns 400 for required fields when body is empty', async () => {
     const errors = await validate({});
-    const fields = ['amount', 'currency', 'sourceAddress'];
+    const fields = ['amount', 'currency'];
     for (const field of fields) {
       expect(errors.some((m) => m.includes(field))).toBe(true);
     }
@@ -76,7 +73,6 @@ describe('POST /transactions/deposit – DTO validation', () => {
     const errors = await validate({
       amount: 0,
       currency: 'XLM',
-      sourceAddress: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
     });
     expect(errors.some((m) => m.includes('amount'))).toBe(true);
   });

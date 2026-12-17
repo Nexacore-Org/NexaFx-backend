@@ -191,7 +191,7 @@ export class KycEmailService {
           </p>
           <div style="background: #FFF0F0; border-left: 3px solid #E74C3C; border-radius: 8px; padding: 16px; margin: 24px 0;">
             <p style="margin: 0 0 8px; color: #1A1A1A; font-weight: 600;">${reasonLabel}</p>
-            <p style="margin: 0; color: #555;">${reason}</p>
+            <p style="margin: 0; color: #555;">${this.escapeHtml(reason)}</p>
           </div>
           <p style="color: #555; line-height: 1.6;">
             ${actionText}

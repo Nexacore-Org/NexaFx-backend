@@ -5,7 +5,7 @@ import { LoanRepayment } from './entities/loan-repayment.entity';
 import { ComplianceFlag } from '../modules/compliance/entities/compliance-flag.entity';
 import { CreditScoringService } from './credit-scoring.service';
 import { LoansService } from './loans.service';
-import { LoansController } from './loans.controller';
+import { AdminLoansController, LoansController } from './loans.controller';
 import { UsersModule } from '../users/users.module';
 import { Transaction } from '../transactions/entities/transaction.entity';
 
@@ -19,7 +19,7 @@ import { Transaction } from '../transactions/entities/transaction.entity';
     ]),
     UsersModule,
   ],
-  controllers: [LoansController],
+  controllers: [LoansController, AdminLoansController],
   providers: [LoansService, CreditScoringService],
   exports: [LoansService],
 })

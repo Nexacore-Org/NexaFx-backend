@@ -79,7 +79,7 @@ export async function seedTestUser(
       "walletSecretKeyEncrypted",
       "referralCode"
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     RETURNING *
     `,
     [
@@ -172,7 +172,9 @@ export async function getLatestOtp(
  * app, so suites that only need the truncate pass the app's DataSource and
  * suites that manage their own data source can call this with no argument.
  */
-export async function setupTestDatabase(dataSource?: DataSource): Promise<void> {
+export async function setupTestDatabase(
+  dataSource?: DataSource,
+): Promise<void> {
   if (dataSource) {
     await truncateAll(dataSource);
   }
@@ -194,14 +196,18 @@ export async function cleanDatabase(dataSource?: DataSource): Promise<void> {
  * The TypeORM pool is closed by app.close(), so this is a no-op unless a
  * suite created its own data source.
  */
-export async function teardownTestDatabase(dataSource?: DataSource): Promise<void> {
+export async function teardownTestDatabase(
+  dataSource?: DataSource,
+): Promise<void> {
   if (dataSource && typeof dataSource.destroy === 'function') {
     await dataSource.destroy();
   }
 }
 
 /** Alias of teardownTestDatabase for suites that close the database. */
-export async function closeTestDatabase(dataSource?: DataSource): Promise<void> {
+export async function closeTestDatabase(
+  dataSource?: DataSource,
+): Promise<void> {
   await teardownTestDatabase(dataSource);
 }
 

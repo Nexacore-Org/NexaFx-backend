@@ -36,6 +36,8 @@ export interface VoteResults {
   totalEligibleVoters: number;
 }
 
+const SNAPSHOT_BATCH_SIZE = 500;
+
 @Injectable()
 export class ProposalService {
   constructor(
@@ -210,7 +212,7 @@ export class ProposalService {
     }
   }
 
-  @Cron(CronExpression.EVERY_SECOND)
+  @Cron(CronExpression.EVERY_MINUTE)
   async captureDueBalanceSnapshots(): Promise<number> {
     const proposals = await this.proposalRepo.find({
       where: {
@@ -224,21 +226,40 @@ export class ProposalService {
     for (const proposal of proposals) {
       captured += await this.proposalRepo.manager.transaction(
         async (manager) => {
-          const claim = await manager
-            .createQueryBuilder()
-            .update(Proposal)
-            .set({ balanceSnapshotsCaptured: true })
-            .where(
-              '"id" = :id AND "status" = :status AND "balanceSnapshotsCaptured" = false',
-              { id: proposal.id, status: ProposalStatus.ACTIVE },
-            )
-            .execute();
-          if (!claim.affected) {
-            return 0;
-          }
-
           const userRepo = manager.getRepository(User);
           const snapshotRepo = manager.getRepository(ProposalBalanceSnapshot);
+          let offset = 0;
+          let snapshotCount = 0;
+          let users: User[];
+          do {
+            users = await userRepo.find({
+              where: {
+                isActive: true,
+                isVerified: true,
+                isSuspended: false,
+                isDeleted: false,
+                deletedAt: IsNull(),
+                createdAt: LessThanOrEqual(proposal.votingStartAt),
+              },
+              order: { id: 'ASC' },
+              skip: offset,
+              take: SNAPSHOT_BATCH_SIZE,
+            });
+            const snapshots = users.map((user) =>
+              snapshotRepo.create({
+                proposalId: proposal.id,
+                voterId: user.id,
+                weight: String(user.balances?.XLM ?? 0),
+              }),
+            );
+            if (snapshots.length > 0) {
+              await snapshotRepo.insert(snapshots);
+            }
+            snapshotCount += snapshots.length;
+            offset += users.length;
+          } while (users.length === SNAPSHOT_BATCH_SIZE);
+
+          return snapshotCount;
           const users = await userRepo.find({
             where: {
               isActive: true,
@@ -249,6 +270,22 @@ export class ProposalService {
               createdAt: LessThanOrEqual(proposal.votingStartAt),
             },
           });
+          const claim = await manager
+            .createQueryBuilder()
+            .update(Proposal)
+            .set({
+              balanceSnapshotsCaptured: true,
+              electorateCount: users.length,
+            })
+            .where(
+              '"id" = :id AND "status" = :status AND "balanceSnapshotsCaptured" = false',
+              { id: proposal.id, status: ProposalStatus.ACTIVE },
+            )
+            .execute();
+          if (!claim.affected) {
+            return 0;
+          }
+
           const snapshots = users.map((user) =>
             snapshotRepo.create({
               proposalId: proposal.id,
@@ -277,8 +314,7 @@ export class ProposalService {
       throw new NotFoundException('Proposal not found');
     }
 
-    const eligibleUsers = await this.countEligibleVoters();
-    const results = this.calculateResults(proposal, eligibleUsers);
+    const results = this.calculateResults(proposal);
 
     return {
       proposal: this.serializeProposal(proposal),
@@ -341,8 +377,7 @@ export class ProposalService {
       };
     }
 
-    const eligibleUsers = await this.countEligibleVoters();
-    const results = this.calculateResults(proposal, eligibleUsers);
+    const results = this.calculateResults(proposal);
 
     return {
       proposal: this.serializeProposal(proposal),
@@ -350,23 +385,9 @@ export class ProposalService {
     };
   }
 
-  private async countEligibleVoters(): Promise<number> {
-    return this.userRepo.count({
-      where: {
-        isActive: true,
-        isVerified: true,
-        isSuspended: false,
-        isDeleted: false,
-        deletedAt: IsNull(),
-      },
-    });
-  }
-
-  private calculateResults(
-    proposal: Proposal,
-    totalEligibleVoters: number,
-  ): VoteResults {
+  private calculateResults(proposal: Proposal): VoteResults {
     const votes = proposal.votes ?? [];
+    const totalEligibleVoters = proposal.electorateCount ?? 0;
     let yesWeight = 0;
     let noWeight = 0;
     let abstainWeight = 0;
@@ -443,20 +464,28 @@ export class ProposalService {
 
     let finalized = 0;
     for (const proposal of expired) {
-      const eligibleUsers = await this.countEligibleVoters();
-      const results = this.calculateResults(proposal, eligibleUsers);
-
-      proposal.totalVotingWeight = results.totalWeight;
-      proposal.finalYesWeight = results.yesWeight;
-      proposal.finalNoWeight = results.noWeight;
-      proposal.finalAbstainWeight = results.abstainWeight;
-      proposal.quorumReached = results.quorumReached;
-      proposal.status = results.passing
-        ? ProposalStatus.PASSED
-        : ProposalStatus.FAILED;
-
-      await this.proposalRepo.save(proposal);
-      finalized += 1;
+      const results = this.calculateResults(proposal);
+      const update = await this.proposalRepo
+        .createQueryBuilder()
+        .update(Proposal)
+        .set({
+          totalVotingWeight: results.totalWeight,
+          finalYesWeight: results.yesWeight,
+          finalNoWeight: results.noWeight,
+          finalAbstainWeight: results.abstainWeight,
+          quorumReached: results.quorumReached,
+          status: results.passing
+            ? ProposalStatus.PASSED
+            : ProposalStatus.FAILED,
+        })
+        .where('"id" = :id AND "status" = :status', {
+          id: proposal.id,
+          status: ProposalStatus.ACTIVE,
+        })
+        .execute();
+      if (update.affected) {
+        finalized += 1;
+      }
     }
 
     return finalized;

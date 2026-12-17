@@ -13,7 +13,7 @@ import { DataSource } from 'typeorm';
 import Decimal from 'decimal.js';
 import { IsNull } from 'typeorm';
 import { BalanceService } from '../../balances/balance.service';
-import { Asset, Operation } from 'stellar-sdk';
+import { Asset, Operation } from '@stellar/stellar-sdk';
 import { TransactionsService } from './transaction.service';
 import { Transaction, TransactionStatus } from '../entities/transaction.entity';
 import { CurrenciesService } from '../../currencies/currencies.service';

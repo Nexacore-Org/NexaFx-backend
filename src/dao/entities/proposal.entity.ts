@@ -92,6 +92,9 @@ export class Proposal {
   @Column({ type: 'boolean', default: false })
   balanceSnapshotsCaptured: boolean;
 
+  @Column({ type: 'integer', default: 0 })
+  electorateCount: number;
+
   @Column({ type: 'varchar', length: 128, nullable: true })
   stellarContractId: string | null;
 

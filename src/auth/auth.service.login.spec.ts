@@ -23,6 +23,7 @@ import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-act
 import { GdprService } from '../modules/gdpr/gdpr.service';
 import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { OAuthAccount } from './entities/oauth-account.entity';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
 
 const EMAIL = 'victim@example.com';
 const PASSWORD = 'Password123!';
@@ -76,7 +77,10 @@ describe('AuthService login lockout', () => {
           },
         },
         { provide: OtpDeliveryService, useValue: { sendOtp: jest.fn() } },
-        { provide: JwtService, useValue: { sign: jest.fn(), verify: jest.fn() } },
+        {
+          provide: JwtService,
+          useValue: { sign: jest.fn(), verify: jest.fn() },
+        },
         { provide: ConfigService, useValue: config },
         { provide: StellarService, useValue: {} },
         { provide: EncryptionService, useValue: {} },
@@ -87,7 +91,10 @@ describe('AuthService login lockout', () => {
         { provide: ReferralsService, useValue: {} },
         { provide: TwoFactorService, useValue: {} },
         { provide: WalletsService, useValue: {} },
-        { provide: UnifiedActivityFeedService, useValue: { append: jest.fn() } },
+        {
+          provide: UnifiedActivityFeedService,
+          useValue: { append: jest.fn() },
+        },
         { provide: GdprService, useValue: {} },
         {
           provide: getRepositoryToken(PasswordResetAttempt),
@@ -96,6 +103,13 @@ describe('AuthService login lockout', () => {
         {
           provide: getRepositoryToken(OAuthAccount),
           useValue: { findOne: jest.fn(), save: jest.fn() },
+        },
+        {
+          provide: REDIS_CLIENT,
+          useValue: {
+            eval: jest.fn().mockResolvedValue(1),
+            set: jest.fn().mockResolvedValue('OK'),
+          },
         },
       ],
     }).compile();
@@ -107,7 +121,9 @@ describe('AuthService login lockout', () => {
 
   describe('login', () => {
     it('counts a wrong password', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser({ password: await hashPassword() }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ password: await hashPassword() }),
+      );
 
       const result = await service.login({ email: EMAIL, password: 'wrong' });
 
@@ -126,7 +142,9 @@ describe('AuthService login lockout', () => {
         if (key === 'AUTH_LOCKOUT_DURATION_MINUTES') return '30';
         return undefined;
       });
-      usersService.findByEmail.mockResolvedValue(makeUser({ password: await hashPassword() }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ password: await hashPassword() }),
+      );
 
       await service.login({ email: EMAIL, password: 'wrong' });
 
@@ -139,7 +157,9 @@ describe('AuthService login lockout', () => {
 
     it('does not send an OTP for a wrong password', async () => {
       const generateOtp = jest.fn();
-      usersService.findByEmail.mockResolvedValue(makeUser({ password: await hashPassword() }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ password: await hashPassword() }),
+      );
       const moduleRef = service as unknown as {
         otpsService: { generateOtp: jest.Mock };
       };
@@ -183,7 +203,9 @@ describe('AuthService login lockout', () => {
       service.loginV2({ email: EMAIL, password }, 'en');
 
     it('counts a wrong password', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser({ password: await hashPassword() }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ password: await hashPassword() }),
+      );
 
       await expect(asV2('wrong')).rejects.toThrow(UnauthorizedException);
 
@@ -195,13 +217,17 @@ describe('AuthService login lockout', () => {
     });
 
     it('writes a FAILED_LOGIN audit event', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser({ password: await hashPassword() }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ password: await hashPassword() }),
+      );
 
       await expect(asV2('wrong')).rejects.toThrow(UnauthorizedException);
 
-      const audit = (service as unknown as {
-        auditLogsService: { logAuthEvent: jest.Mock };
-      }).auditLogsService.logAuthEvent;
+      const audit = (
+        service as unknown as {
+          auditLogsService: { logAuthEvent: jest.Mock };
+        }
+      ).auditLogsService.logAuthEvent;
       expect(audit).toHaveBeenCalledWith(
         'user-1',
         AuditAction.FAILED_LOGIN,
@@ -227,9 +253,11 @@ describe('AuthService login lockout', () => {
       usersService.findById.mockResolvedValue(
         makeUser({ isTwoFactorEnabled: false, lockedUntil: null }),
       );
-      const otpsService = (service as unknown as {
-        otpsService: { validateOtp: jest.Mock };
-      }).otpsService;
+      const otpsService = (
+        service as unknown as {
+          otpsService: { validateOtp: jest.Mock };
+        }
+      ).otpsService;
       otpsService.validateOtp = jest.fn().mockResolvedValue(true);
 
       await service.verifyLoginOtp({ email: EMAIL, otp: '123456' });
@@ -283,9 +311,11 @@ describe('AuthService login lockout', () => {
 
     it('verifyLoginOtp refuses a suspended account', async () => {
       usersService.findById.mockResolvedValue(suspended());
-      const otpsService = (service as unknown as {
-        otpsService: { validateOtp: jest.Mock };
-      }).otpsService;
+      const otpsService = (
+        service as unknown as {
+          otpsService: { validateOtp: jest.Mock };
+        }
+      ).otpsService;
       otpsService.validateOtp = jest.fn().mockResolvedValue(true);
 
       await expect(
@@ -296,9 +326,11 @@ describe('AuthService login lockout', () => {
 
     it('verifyLoginOtp refuses a deleted account', async () => {
       usersService.findById.mockResolvedValue(deleted());
-      const otpsService = (service as unknown as {
-        otpsService: { validateOtp: jest.Mock };
-      }).otpsService;
+      const otpsService = (
+        service as unknown as {
+          otpsService: { validateOtp: jest.Mock };
+        }
+      ).otpsService;
       otpsService.validateOtp = jest.fn().mockResolvedValue(true);
 
       await expect(
@@ -307,12 +339,14 @@ describe('AuthService login lockout', () => {
     });
 
     it('refreshAccessToken stops minting tokens for a deleted account', async () => {
-      const refreshTokensService = (service as unknown as {
-        refreshTokensService: {
-          rotateRefreshToken: jest.Mock;
-          createRefreshToken: jest.Mock;
-        };
-      }).refreshTokensService;
+      const refreshTokensService = (
+        service as unknown as {
+          refreshTokensService: {
+            rotateRefreshToken: jest.Mock;
+            createRefreshToken: jest.Mock;
+          };
+        }
+      ).refreshTokensService;
       refreshTokensService.rotateRefreshToken.mockResolvedValue({
         userId: 'user-1',
       });
@@ -323,12 +357,14 @@ describe('AuthService login lockout', () => {
     });
 
     it('refreshAccessToken stops minting tokens for a suspended account', async () => {
-      const refreshTokensService = (service as unknown as {
-        refreshTokensService: {
-          rotateRefreshToken: jest.Mock;
-          createRefreshToken: jest.Mock;
-        };
-      }).refreshTokensService;
+      const refreshTokensService = (
+        service as unknown as {
+          refreshTokensService: {
+            rotateRefreshToken: jest.Mock;
+            createRefreshToken: jest.Mock;
+          };
+        }
+      ).refreshTokensService;
       refreshTokensService.rotateRefreshToken.mockResolvedValue({
         userId: 'user-1',
       });
@@ -340,13 +376,15 @@ describe('AuthService login lockout', () => {
     });
 
     it('still issues tokens for a healthy account', async () => {
-      const refreshTokensService = (service as unknown as {
-        refreshTokensService: {
-          rotateRefreshToken: jest.Mock;
-          createRefreshToken: jest.Mock;
-        };
-        jwtService: { sign: jest.Mock };
-      }).refreshTokensService;
+      const refreshTokensService = (
+        service as unknown as {
+          refreshTokensService: {
+            rotateRefreshToken: jest.Mock;
+            createRefreshToken: jest.Mock;
+          };
+          jwtService: { sign: jest.Mock };
+        }
+      ).refreshTokensService;
       refreshTokensService.rotateRefreshToken.mockResolvedValue({
         userId: 'user-1',
       });

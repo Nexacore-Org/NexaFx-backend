@@ -4,6 +4,7 @@ import {
   HttpException,
   HttpStatus,
   NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -17,7 +18,7 @@ import {
   Address,
   Horizon,
   rpc,
-} from 'stellar-sdk';
+} from '@stellar/stellar-sdk';
 import {
   RewardDistribution,
   RewardDistributionStatus,
@@ -28,6 +29,8 @@ import { IdempotencyService } from '../common/services/idempotency.service';
 import { DistributeRewardDto } from './dto/distribute-reward.dto';
 
 const DAO_REWARD_FUNCTION = 'distribute';
+const SOROBAN_POLL_INTERVAL_MS = 1_000;
+const SOROBAN_POLL_TIMEOUT_MS = 60_000;
 
 function amountToStroops(amount: number): bigint {
   const [mantissa, exponentPart] = amount.toString().toLowerCase().split('e');
@@ -173,11 +176,54 @@ export class DaoService {
       prepared.sign(this.hotWalletKeypair);
 
       const submitResult = await this.sorobanServer.sendTransaction(prepared);
+      const submitStatus = String(submitResult.status);
 
-      return {
-        txHash: submitResult.hash,
-        result: submitResult,
-      };
+      if (submitStatus === 'ERROR') {
+        throw new HttpException(
+          'Soroban rejected the transaction',
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+      if (submitStatus === 'TRY_AGAIN_LATER') {
+        throw new HttpException(
+          'Soroban could not accept the transaction; retry later',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      if (submitStatus === 'SUCCESS') {
+        return { txHash: submitResult.hash, result: submitResult };
+      }
+      if (submitStatus !== 'PENDING' && submitStatus !== 'DUPLICATE') {
+        throw new HttpException(
+          `Unexpected Soroban submission status: ${submitStatus}`,
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+
+      const deadline = Date.now() + SOROBAN_POLL_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const transactionResult = await this.sorobanServer.getTransaction(
+          submitResult.hash,
+        );
+        const transactionStatus = String(transactionResult.status);
+        if (transactionStatus === 'SUCCESS') {
+          return { txHash: submitResult.hash, result: transactionResult };
+        }
+        if (transactionStatus === 'FAILED') {
+          throw new HttpException(
+            'Soroban transaction failed',
+            HttpStatus.BAD_GATEWAY,
+          );
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, SOROBAN_POLL_INTERVAL_MS),
+        );
+      }
+
+      throw new HttpException(
+        'Soroban transaction confirmation timed out',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
     } catch (err: any) {
       this.logger.error(
         `Failed Soroban contract invocation for ${contractId}.${functionName}`,
@@ -219,6 +265,11 @@ export class DaoService {
       });
       if (!user) {
         throw new NotFoundException('User not found');
+      }
+      if (!user.walletPublicKey) {
+        throw new BadRequestException(
+          'Recipient must have a wallet before a reward can be distributed',
+        );
       }
 
       const contractId = this.defaultContractId;

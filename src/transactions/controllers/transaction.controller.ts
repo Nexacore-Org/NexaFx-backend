@@ -11,6 +11,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { Audit } from '../../common/decorators/audit.decorator';
 import {
@@ -163,7 +164,12 @@ export class TransactionsController {
     @Query('amount') amount: number,
     @Query('mode') mode: 'strict-send' | 'strict-receive' = 'strict-send',
   ) {
-    return this.transactionsService.getSwapPreview(from, to, amount, mode);
+    return this.transactionsService.getSwapPreview(
+      from,
+      to,
+      typeof amount === 'string' ? Number(amount) : amount,
+      mode,
+    );
   }
 
   @Post(':id/verify')
@@ -189,7 +195,7 @@ export class TransactionsController {
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   @ApiResponse({ status: 500, description: 'Blockchain verification failed' })
   async verifyTransaction(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     // Argument order matters: the service signature is
@@ -273,7 +279,7 @@ export class TransactionsController {
   })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async findOne(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.findOne(id, req.user.userId);
@@ -296,7 +302,7 @@ export class TransactionsController {
   })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async updateNote(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() body: UpdateNoteDto,
     @Request() req,
   ): Promise<TransactionResponseDto> {
@@ -324,7 +330,7 @@ export class TransactionsController {
   })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async deleteNote(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.updateNote(id, req.user.userId, null);
@@ -351,7 +357,7 @@ export class TransactionsController {
   })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async updateTags(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() body: UpdateTagsDto,
     @Request() req,
   ): Promise<TransactionResponseDto> {
@@ -385,7 +391,7 @@ export class TransactionsController {
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   @Audit('transaction.cancelled')
   async cancelTransaction(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.cancelTransaction(id, req.user.userId);

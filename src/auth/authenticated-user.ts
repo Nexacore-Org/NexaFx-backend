@@ -7,6 +7,7 @@ export interface JwtPayload {
   email: string;
   role: string;
   authStage?: 'partial_auth';
+  typ?: string;
   tokenVersion?: number;
   // Impersonation fields — only present when isImpersonation === true
   isImpersonation?: boolean;

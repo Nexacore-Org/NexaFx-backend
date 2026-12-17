@@ -53,6 +53,9 @@ import { TransactionsV2Module } from './transactions/transaction-v2.module';
 import { TaxModule } from './tax/tax.module';
 import { FlagsModule } from './modules/flags/flags.module';
 import { UnifiedActivityFeedModule } from './unified-activity-feed/unified-activity-feed.module';
+import { LoansModule } from './loans/loans.module';
+import { VaultsModule } from './vaults/vaults.module';
+import { MicroSavingsModule } from './modules/micro-savings/micro-savings.module';
 
 @Module({
   imports: [
@@ -142,6 +145,9 @@ import { UnifiedActivityFeedModule } from './unified-activity-feed/unified-activ
     PortfolioModule,
     FinancialHealthModule,
     CustomReportsModule,
+    LoansModule,
+    VaultsModule,
+    MicroSavingsModule,
   ],
   controllers: [AppController],
   providers: [

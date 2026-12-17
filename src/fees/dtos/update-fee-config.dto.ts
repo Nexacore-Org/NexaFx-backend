@@ -55,8 +55,8 @@ export class UpdateFeeConfigDto {
   })
   @IsOptional()
   @IsNumber()
-  @IsPositive()
-  minFee?: number;
+  @Min(0)
+  minFee?: number | null;
 
   @ApiPropertyOptional({
     example: 50,
@@ -64,8 +64,8 @@ export class UpdateFeeConfigDto {
   })
   @IsOptional()
   @IsNumber()
-  @IsPositive()
-  maxFee?: number;
+  @Min(0)
+  maxFee?: number | null;
 
   @ApiPropertyOptional({
     example: true,

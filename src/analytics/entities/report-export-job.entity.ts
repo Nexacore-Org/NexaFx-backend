@@ -25,8 +25,8 @@ export class ReportExportJob {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column({ name: 'user_id', type: 'uuid' })
-  @Index()
+  @Column({ type: 'uuid' })
+  @Index('IDX_report_export_jobs_userId')
   userId: string;
 
   @Column({
@@ -34,7 +34,7 @@ export class ReportExportJob {
     enum: ExportJobStatus,
     default: ExportJobStatus.PENDING,
   })
-  @Index()
+  @Index('IDX_report_export_jobs_status')
   status: ExportJobStatus;
 
   @Column({
@@ -43,36 +43,36 @@ export class ReportExportJob {
   })
   format: ExportFormat;
 
-  @Column({ name: 'from_date', type: 'timestamptz' })
+  @Column({ type: 'timestamptz' })
   fromDate: Date;
 
-  @Column({ name: 'to_date', type: 'timestamptz' })
+  @Column({ type: 'timestamptz' })
   toDate: Date;
 
   @Column({ type: 'varchar', length: 255, nullable: true })
   filename: string | null;
 
-  @Column({ type: 'varchar', name: 'file_url', length: 500, nullable: true })
+  @Column({ type: 'varchar', length: 500, nullable: true })
   fileUrl: string | null;
 
-  @Column({ name: 's3_url', type: 'varchar', length: 512, nullable: true })
+  @Column({ type: 'varchar', length: 512, nullable: true })
   s3Url: string | null;
 
-  @Column({ name: 'file_size', type: 'bigint', nullable: true })
+  @Column({ type: 'bigint', nullable: true })
   fileSize: number | null;
 
-  @Column({ name: 'error_message', type: 'text', nullable: true })
+  @Column({ type: 'text', nullable: true })
   errorMessage: string | null;
 
-  @Column({ name: 'record_count', type: 'int', default: 0 })
+  @Column({ type: 'int', default: 0 })
   recordCount: number;
 
-  @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
+  @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 
-  @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' })
+  @UpdateDateColumn({ type: 'timestamptz' })
   updatedAt: Date;
 
-  @Column({ name: 'completed_at', type: 'timestamptz', nullable: true })
+  @Column({ type: 'timestamptz', nullable: true })
   completedAt: Date | null;
 }

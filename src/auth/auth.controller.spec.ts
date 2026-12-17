@@ -10,13 +10,23 @@ import * as request from 'supertest';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { ConfigService } from '@nestjs/config';
+import { OAuthCodeService } from './oauth-code.service';
+import { LoginDto } from './dto/login.dto';
+
+jest.mock('./auth.service', () => ({
+  AuthService: class AuthService {},
+}));
 
 describe('AuthController (validation & responses)', () => {
   let app: INestApplication;
 
   const mockAuthService = {
+    login: jest.fn(),
     refreshAccessToken: jest.fn(),
+    forgotPassword: jest.fn(),
   };
+
+  let controller: AuthController;
 
   beforeAll(async () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
@@ -24,9 +34,11 @@ describe('AuthController (validation & responses)', () => {
       providers: [
         { provide: AuthService, useValue: mockAuthService },
         { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: OAuthCodeService, useValue: {} },
       ],
     }).compile();
 
+    controller = moduleRef.get<AuthController>(AuthController);
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(
       new ValidationPipe({
@@ -42,6 +54,25 @@ describe('AuthController (validation & responses)', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  it('passes client IP and User-Agent to AuthService.login', async () => {
+    const loginDto = Object.assign(new LoginDto(), {
+      email: 'user@example.com',
+      password: 'password123',
+    });
+    const req = {
+      ip: '203.0.113.10',
+      get: jest.fn().mockReturnValue('controller-test-agent'),
+    };
+
+    await controller.login(loginDto, req);
+
+    expect(mockAuthService.login).toHaveBeenCalledWith(
+      loginDto,
+      '203.0.113.10',
+      'controller-test-agent',
+    );
   });
 
   it('returns 400 for empty body', () => {
@@ -75,5 +106,23 @@ describe('AuthController (validation & responses)', () => {
       .expect((res) => {
         if (!res.body.accessToken) throw new Error('missing accessToken');
       });
+  });
+
+  it('passes client IP and user agent to forgot-password', async () => {
+    mockAuthService.forgotPassword.mockResolvedValueOnce({
+      message: 'If an account exists, instructions have been sent.',
+    });
+
+    await request(app.getHttpServer())
+      .post('/v1/auth/forgot-password')
+      .set('User-Agent', 'auth-controller-test')
+      .send({ email: 'person@example.com' })
+      .expect(HttpStatus.OK);
+
+    expect(mockAuthService.forgotPassword).toHaveBeenCalledWith(
+      { email: 'person@example.com' },
+      expect.any(String),
+      'auth-controller-test',
+    );
   });
 });

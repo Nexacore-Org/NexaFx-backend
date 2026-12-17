@@ -10,26 +10,29 @@ import {
 import { User } from '../../users/user.entity';
 
 @Entity('balance_snapshots')
-@Index(['userId', 'snapshotDate'])
+@Index('IDX_balance_snapshots_userId_snapshotDate', ['userId', 'snapshotDate'])
 export class BalanceSnapshot {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column({ name: 'user_id', type: 'uuid' })
-  @Index()
+  @Column({ type: 'uuid' })
+  @Index('IDX_balance_snapshots_userId')
   userId: string;
 
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
-  @JoinColumn({ name: 'user_id' })
+  @JoinColumn({
+    name: 'userId',
+    foreignKeyConstraintName: 'FK_balance_snapshots_user',
+  })
   user: User;
 
   @Column({ type: 'jsonb' })
   balances: Record<string, number>;
 
-  @Column({ name: 'snapshot_date', type: 'date' })
-  @Index()
+  @Column({ type: 'date' })
+  @Index('IDX_balance_snapshots_snapshotDate')
   snapshotDate: string;
 
-  @CreateDateColumn({ name: 'created_at' })
+  @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 }

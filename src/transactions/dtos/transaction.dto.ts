@@ -10,7 +10,11 @@ import {
   MaxLength,
   ArrayMaxSize,
   Min,
+  Matches,
+  Max,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsStellarPublicKey } from '../../common/decorators/is-stellar-public-key.decorator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   TransactionStatus,
@@ -20,48 +24,51 @@ import {
 /**
  * Payload for POST /transactions/deposit.
  *
- * **Frontend contract** (lib/api/transactions.ts):
- * All three fields below must be sent. `sourceAddress` is the user’s Stellar
- * public key — read it from `GET /users/profile` → `walletAddress`. Omitting
- * it will cause the backend to return a 400 with the message
- * "sourceAddress should not be empty".
+ * `sourceAddress` is accepted for compatibility with older clients but is
+ * ignored. The server selects the destination wallet and returns its address
+ * and a unique payment memo in the deposit response.
  *
  * Example request body:
  * ```json
- * { "amount": 100.5, "currency": "XLM", "sourceAddress": "GDQP2K..." }
+ * { "amount": 100.5, "currency": "XLM" }
  * ```
  */
 export class CreateDepositDto {
-  @ApiProperty({ example: 100.5, description: 'Amount to deposit', minimum: 0.01 })
-  @IsNumber()
+  @ApiProperty({
+    example: 100.5,
+    description: 'Amount to deposit',
+    minimum: 0.01,
+  })
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency: string;
 
-  /**
-   * The user’s Stellar public key (G…).
-   * **Required.** Obtain from `GET /users/profile` → `walletAddress`.
-   * The backend uses this as the transaction source account on the Stellar
-   * network; the request will be rejected with 400 if this field is absent.
-   */
-  @ApiProperty({
+  /** @deprecated Accepted for compatibility; never used as a payment source. */
+  @ApiPropertyOptional({
     example: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
     description:
-      'User’s Stellar public key (G…). Required. Read from GET /users/profile → walletAddress.',
+      'Deprecated and ignored. The deposit destination is resolved from the authenticated user’s selected wallet.',
   })
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  sourceAddress: string;
+  sourceAddress?: string;
 
-  @ApiPropertyOptional({ description: 'Optional wallet to credit (UUID). Defaults to primary wallet.', format: 'uuid' })
   @ApiPropertyOptional({
     description:
-      'Optional wallet to credit. When omitted, the user’s default wallet is used.',
+      'Optional wallet to credit (UUID). Defaults to primary wallet.',
+    format: 'uuid',
+  })
+  @ApiPropertyOptional({
+    description:
+      'Optional custodial wallet to credit. Watch-only wallets are not accepted. When omitted, the user’s default custodial wallet is used.',
   })
   @IsOptional()
   @IsUUID()
@@ -69,7 +76,8 @@ export class CreateDepositDto {
 
   @ApiPropertyOptional({
     example: 'Payment for October rent',
-    description: 'Shared memo visible to both parties (max 200 chars). Also written to Stellar memo field (truncated to 28 bytes if needed).',
+    description:
+      'Optional shared memo visible to both parties (max 200 chars).',
     maxLength: 200,
   })
   @IsOptional()
@@ -103,31 +111,35 @@ export class CreateDepositDto {
  * ```
  */
 export class CreateWithdrawalDto {
-  @ApiProperty({ example: 50.25, description: 'Amount to withdraw', minimum: 0.01 })
-  @IsNumber()
+  @ApiProperty({
+    example: 50.25,
+    description: 'Amount to withdraw',
+    minimum: 0.01,
+  })
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency: string;
 
   @ApiPropertyOptional({
     example: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
-    description: 'Stellar destination address. Optional when beneficiaryId is provided — if both are given, beneficiaryId takes precedence.',
     description:
       "The recipient's Stellar public key (G...) or fiat destination address. " +
       'Optional when beneficiaryId is provided - if both are given, beneficiaryId takes precedence. ' +
       'At least one of destinationAddress or beneficiaryId must be provided.',
   })
-  @IsString()
   @IsOptional()
+  @IsStellarPublicKey()
   destinationAddress?: string;
 
   @ApiPropertyOptional({
-    description: "ID of a saved beneficiary. If provided, the beneficiary's walletAddress is used as the destination and lastUsedAt is updated on success.",
     description:
       "ID of a saved beneficiary. If provided, the beneficiary's walletAddress " +
       'is used as the destination and lastUsedAt is updated on success. ' +
@@ -138,10 +150,10 @@ export class CreateWithdrawalDto {
   @IsOptional()
   beneficiaryId?: string;
 
-  @ApiPropertyOptional({ description: 'Optional wallet to withdraw from (UUID). Defaults to primary wallet.', format: 'uuid' })
   @ApiPropertyOptional({
     description:
-      'Optional wallet to withdraw from. When omitted, the user’s default wallet is used.',
+      'Optional wallet to withdraw from (UUID). When omitted, the user’s default wallet is used.',
+    format: 'uuid',
   })
   @IsOptional()
   @IsUUID()
@@ -149,7 +161,8 @@ export class CreateWithdrawalDto {
 
   @ApiPropertyOptional({
     example: 'Sending funds to Alice',
-    description: 'Shared memo visible to both parties (max 200 chars). Also written to Stellar memo field (truncated to 28 bytes if needed).',
+    description:
+      'Shared memo visible to both parties (max 200 chars). Also written to Stellar memo field (truncated to 28 bytes if needed).',
     maxLength: 200,
   })
   @IsOptional()
@@ -159,31 +172,46 @@ export class CreateWithdrawalDto {
 }
 
 export class VerifyTransactionDto {
-  @ApiProperty({ example: '550e8400-e29b-41d4-a716-446655440000', description: 'UUID of the transaction to verify' })
+  @ApiProperty({
+    example: '550e8400-e29b-41d4-a716-446655440000',
+    description: 'UUID of the transaction to verify',
+  })
   @IsUUID()
   @IsNotEmpty()
   transactionId: string;
 }
 
 export class TransactionQueryDto {
-  @ApiPropertyOptional({ enum: TransactionType, description: 'Filter by transaction type' })
+  @ApiPropertyOptional({
+    enum: TransactionType,
+    description: 'Filter by transaction type',
+  })
   @IsOptional()
   @IsEnum(TransactionType)
   type?: TransactionType;
 
-  @ApiPropertyOptional({ enum: TransactionStatus, description: 'Filter by transaction status' })
+  @ApiPropertyOptional({
+    enum: TransactionStatus,
+    description: 'Filter by transaction status',
+  })
   @IsOptional()
   @IsEnum(TransactionStatus)
   status?: TransactionStatus;
 
-  @ApiPropertyOptional({ example: 'XLM', description: 'Filter by currency code' })
+  @ApiPropertyOptional({
+    example: 'XLM',
+    description: 'Filter by currency code',
+  })
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency?: string;
 
   @ApiPropertyOptional({
     example: 'rent',
-    description: 'Filter transactions that contain this tag (exact match, case-insensitive)',
+    description:
+      'Filter transactions that contain this tag (exact match, case-insensitive)',
     maxLength: 30,
   })
   @IsOptional()
@@ -193,7 +221,8 @@ export class TransactionQueryDto {
 
   @ApiPropertyOptional({
     example: 'mum',
-    description: 'Search across userNote, counterpartyMemo, and txHash (PostgreSQL ILIKE)',
+    description:
+      'Search across userNote, counterpartyMemo, and txHash (PostgreSQL ILIKE)',
     maxLength: 100,
   })
   @IsOptional()
@@ -201,13 +230,23 @@ export class TransactionQueryDto {
   @MaxLength(100)
   search?: string;
 
-  @ApiPropertyOptional({ example: 1, description: 'Page number', minimum: 1, default: 1 })
+  @ApiPropertyOptional({
+    example: 1,
+    description: 'Page number',
+    minimum: 1,
+    default: 1,
+  })
   @IsOptional()
   @IsNumber()
   @Min(1)
   page?: number;
 
-  @ApiPropertyOptional({ example: 20, description: 'Items per page', minimum: 1, default: 20 })
+  @ApiPropertyOptional({
+    example: 20,
+    description: 'Items per page',
+    minimum: 1,
+    default: 20,
+  })
   @IsOptional()
   @IsNumber()
   @Min(1)
@@ -215,20 +254,28 @@ export class TransactionQueryDto {
 }
 
 export class CreateSwapDto {
-  @ApiProperty({ example: 10, description: 'Amount of source currency to swap', minimum: 0.01 })
-  @IsNumber()
+  @ApiProperty({
+    example: 10,
+    description: 'Amount of source currency to swap',
+    minimum: 0.01,
+  })
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Source currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   fromCurrency: string;
 
   @ApiProperty({ example: 'USDC', description: 'Destination currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   toCurrency: string;
 
   @ApiProperty({
@@ -239,7 +286,11 @@ export class CreateSwapDto {
   @IsNotEmpty()
   sourceAddress: string;
 
-  @ApiPropertyOptional({ description: 'Optional wallet to use for the swap (UUID). sourceAddress must match the wallet public key.', format: 'uuid' })
+  @ApiPropertyOptional({
+    description:
+      'Optional wallet to use for the swap (UUID). sourceAddress must match the wallet public key.',
+    format: 'uuid',
+  })
   @ApiPropertyOptional({
     description:
       'Optional wallet to use for the swap. When omitted, the user’s default wallet is used. ' +
@@ -251,7 +302,8 @@ export class CreateSwapDto {
 
   @ApiPropertyOptional({
     example: 'Converting savings to USDC',
-    description: 'Shared memo visible to both parties (max 200 chars). Also written to Stellar memo field (truncated to 28 bytes if needed).',
+    description:
+      'Shared memo visible to both parties (max 200 chars). Also written to Stellar memo field (truncated to 28 bytes if needed).',
     maxLength: 200,
   })
   @IsOptional()
@@ -293,6 +345,9 @@ export class TagUsageDto {
   @ApiProperty({ example: 'rent' })
   tag: string;
 
-  @ApiProperty({ example: 5, description: 'Number of transactions with this tag' })
+  @ApiProperty({
+    example: 5,
+    description: 'Number of transactions with this tag',
+  })
   count: number;
 }

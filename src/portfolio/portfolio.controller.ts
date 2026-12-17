@@ -27,7 +27,7 @@ import {
 @ApiTags('Portfolio')
 @ApiBearerAuth('access-token')
 @UseGuards(JwtAuthGuard)
-@Controller('v2/portfolio')
+@Controller({ path: 'portfolio', version: '2' })
 export class PortfolioController {
   constructor(private readonly portfolioService: PortfolioService) {}
 

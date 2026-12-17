@@ -28,6 +28,7 @@ import { ScreeningStatus } from '../sanctions/entities/kyc-screening.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
+import { KycEmailService } from './kyc-email.service';
 
 type DocumentFiles = {
   governmentIdFront?: Express.Multer.File;
@@ -54,6 +55,7 @@ export class KycService {
     private readonly storageService: StorageService,
     private readonly activityFeedService: UnifiedActivityFeedService,
     private readonly sanctionsService: SanctionsService,
+    private readonly kycEmailService: KycEmailService,
   ) {}
 
   async applyForKyc(
@@ -105,7 +107,7 @@ export class KycService {
     });
 
     if (existingActiveKyc) {
-      throw new BadRequestException(
+      throw new ConflictException(
         'You already have a KYC submission under review.',
       );
     }
@@ -206,6 +208,7 @@ export class KycService {
     return this.dataSource.transaction(async (manager) => {
       const existingKyc = await manager.findOne(KYCApplication, {
         where: { id: applicationId, userId },
+        lock: { mode: 'pessimistic_write' },
       });
 
       if (
@@ -319,6 +322,7 @@ export class KycService {
         };
       }
 
+      const previousDocuments = { ...(existingKyc.documents ?? {}) };
       existingKyc.status = KycStatus.PENDING;
       // Merge instead of replace: a resubmission must never drop the documents
       // an approval for the stored tier relies on (ID and selfie).
@@ -329,6 +333,18 @@ export class KycService {
       existingKyc.submittedAt = new Date();
 
       await manager.save(existingKyc);
+
+      const replacedKeys = Object.entries(documents)
+        .map(([key, doc]) => previousDocuments[key]?.s3Key && previousDocuments[key]?.s3Key !== doc.s3Key ? previousDocuments[key].s3Key : null)
+        .filter((v): v is string => Boolean(v));
+
+      for (const key of replacedKeys) {
+        try {
+          await this.storageService.delete(key);
+        } catch (err) {
+          this.logger.warn(`Failed to delete replaced KYC document ${key}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
 
       return {
         message: 'KYC resubmitted successfully',
@@ -474,6 +490,7 @@ export class KycService {
     return this.dataSource.transaction(async (manager) => {
       const kyc = await manager.findOne(KYCApplication, {
         where: { id: kycId },
+        lock: { mode: 'pessimistic_write' },
       });
 
       if (!kyc) throw new NotFoundException('KYC application not found');
@@ -530,6 +547,8 @@ export class KycService {
       };
       await manager.save(Notification, notificationPayload);
 
+      return { kyc, user, notificationPayload };
+    }).then(async ({ kyc, user, notificationPayload }) => {
       if (user.fcmTokens && user.fcmTokens.length > 0) {
         this.firebaseService
           .sendToTokens(
@@ -569,6 +588,12 @@ export class KycService {
           this.logger.error(`Failed to append KYC activity: ${err.message}`),
         );
 
+      this.kycEmailService
+        .sendApprovalEmail(user.email, user.firstName || user.email)
+        .catch((err: Error) =>
+          this.logger.error(`Failed to send KYC approval email: ${err.message}`),
+        );
+
       return { message: 'KYC approved successfully' };
     });
   }
@@ -582,6 +607,7 @@ export class KycService {
     return this.dataSource.transaction(async (manager) => {
       const kyc = await manager.findOne(KYCApplication, {
         where: { id: kycId },
+        lock: { mode: 'pessimistic_write' },
       });
 
       if (!kyc) throw new BadRequestException('KYC application not found');
@@ -627,12 +653,14 @@ export class KycService {
       };
       await manager.save(Notification, notificationPayload);
 
+      return { kyc, user, notificationPayload, newStatus, reason };
+    }).then(async ({ kyc, user, notificationPayload, newStatus, reason }) => {
       if (user.fcmTokens && user.fcmTokens.length > 0) {
         this.firebaseService
           .sendToTokens(
             user.fcmTokens,
             notificationPayload.title,
-            notificationPayload.message,
+            notificationPayload.body,
             { entity: 'KYC', kycStatus: newStatus.toLowerCase() },
             {
               notificationId: notificationPayload.id ?? '',
@@ -668,6 +696,17 @@ export class KycService {
         )
         .catch((err: Error) =>
           this.logger.error(`Failed to append KYC activity: ${err.message}`),
+        );
+
+      this.kycEmailService
+        .sendRejectionEmail(
+          user.email,
+          user.firstName || user.email,
+          reason,
+          newStatus === KycStatus.RESUBMISSION_REQUIRED,
+        )
+        .catch((err: Error) =>
+          this.logger.error(`Failed to send KYC rejection email: ${err.message}`),
         );
 
       return {

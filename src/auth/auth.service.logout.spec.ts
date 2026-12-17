@@ -36,6 +36,7 @@ import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-act
 import { GdprService } from '../modules/gdpr/gdpr.service';
 import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { OAuthAccount } from './entities/oauth-account.entity';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
 
 const USER_ID = 'user-uuid-1';
 const OTHER_USER_ID = 'user-uuid-2';
@@ -72,7 +73,10 @@ describe('AuthService.logout()', () => {
         { provide: StellarService, useValue: { generateWallet: jest.fn() } },
         { provide: EncryptionService, useValue: { encrypt: jest.fn() } },
         { provide: AuditLogsService, useValue: mockAuditLogsService },
-        { provide: ReferralsService, useValue: { createPendingReferral: jest.fn() } },
+        {
+          provide: ReferralsService,
+          useValue: { createPendingReferral: jest.fn() },
+        },
         { provide: TwoFactorService, useValue: { verifyTotpCode: jest.fn() } },
         {
           provide: WalletsService,
@@ -91,6 +95,13 @@ describe('AuthService.logout()', () => {
         {
           provide: getRepositoryToken(OAuthAccount),
           useValue: { findOne: jest.fn(), save: jest.fn() },
+        },
+        {
+          provide: REDIS_CLIENT,
+          useValue: {
+            eval: jest.fn().mockResolvedValue(1),
+            set: jest.fn().mockResolvedValue('OK'),
+          },
         },
       ],
     }).compile();
@@ -113,9 +124,9 @@ describe('AuthService.logout()', () => {
       const result = await service.logout(USER_ID, REFRESH_TOKEN);
 
       expect(result).toEqual({ message: 'Logged out successfully' });
-      expect(
-        mockRefreshTokensService.revokeRefreshToken,
-      ).toHaveBeenCalledWith(REFRESH_TOKEN);
+      expect(mockRefreshTokensService.revokeRefreshToken).toHaveBeenCalledWith(
+        REFRESH_TOKEN,
+      );
     });
 
     it('writes an audit entry without recording the token itself', async () => {
@@ -126,9 +137,9 @@ describe('AuthService.logout()', () => {
         AuditAction.LOGOUT,
         { ip: '10.0.0.1', device: 'jest' },
       );
-      expect(JSON.stringify(mockAuditLogsService.logAuthEvent.mock.calls)).not.toContain(
-        REFRESH_TOKEN,
-      );
+      expect(
+        JSON.stringify(mockAuditLogsService.logAuthEvent.mock.calls),
+      ).not.toContain(REFRESH_TOKEN);
     });
   });
 
@@ -142,9 +153,9 @@ describe('AuthService.logout()', () => {
     });
 
     it('rejects with 401 and leaves the token untouched', async () => {
-      await expect(
-        service.logout(USER_ID, REFRESH_TOKEN),
-      ).rejects.toThrow(UnauthorizedException);
+      await expect(service.logout(USER_ID, REFRESH_TOKEN)).rejects.toThrow(
+        UnauthorizedException,
+      );
 
       expect(
         mockRefreshTokensService.revokeRefreshToken,
@@ -159,9 +170,9 @@ describe('AuthService.logout()', () => {
         new UnauthorizedException('Invalid or expired refresh token'),
       );
 
-      await expect(
-        service.logout(USER_ID, REFRESH_TOKEN),
-      ).rejects.toThrow('Invalid or expired refresh token');
+      await expect(service.logout(USER_ID, REFRESH_TOKEN)).rejects.toThrow(
+        'Invalid or expired refresh token',
+      );
 
       expect(
         mockRefreshTokensService.revokeRefreshToken,

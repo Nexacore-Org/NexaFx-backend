@@ -23,6 +23,7 @@ describe('AuthController (validation & responses)', () => {
   const mockAuthService = {
     login: jest.fn(),
     refreshAccessToken: jest.fn(),
+    forgotPassword: jest.fn(),
   };
 
   let controller: AuthController;
@@ -105,5 +106,23 @@ describe('AuthController (validation & responses)', () => {
       .expect((res) => {
         if (!res.body.accessToken) throw new Error('missing accessToken');
       });
+  });
+
+  it('passes client IP and user agent to forgot-password', async () => {
+    mockAuthService.forgotPassword.mockResolvedValueOnce({
+      message: 'If an account exists, instructions have been sent.',
+    });
+
+    await request(app.getHttpServer())
+      .post('/v1/auth/forgot-password')
+      .set('User-Agent', 'auth-controller-test')
+      .send({ email: 'person@example.com' })
+      .expect(HttpStatus.OK);
+
+    expect(mockAuthService.forgotPassword).toHaveBeenCalledWith(
+      { email: 'person@example.com' },
+      expect.any(String),
+      'auth-controller-test',
+    );
   });
 });

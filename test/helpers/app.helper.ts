@@ -151,7 +151,7 @@ export async function createTestApp(
   }).compile();
 
   const app = moduleFixture.createNestApplication<NestExpressApplication>();
-  configureApp(app, { transformOptions: { enableImplicitConversion: true } });
+  configureApp(app);
   configure?.(app);
 
   await app.init();

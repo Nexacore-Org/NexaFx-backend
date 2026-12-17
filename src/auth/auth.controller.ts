@@ -110,6 +110,7 @@ export class AuthController {
     },
   })
   @Post('verify-login-otp')
+  @Post('verify-login-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify login OTP and receive access tokens' })
   @ApiBody({ type: VerifyLoginOtpDto })
@@ -184,6 +185,8 @@ export class AuthController {
   async forgotPassword(@Body() forgotDto: ForgotPasswordDto, @Req() req: any) {
     const ipAddress = req.ip || req.connection?.remoteAddress || null;
     const userAgent = req.get('User-Agent') || null;
+    const ipAddress = req.ip || req.connection?.remoteAddress;
+    const userAgent = req.get('User-Agent');
     return this.authService.forgotPassword(forgotDto, ipAddress, userAgent);
   }
 
@@ -268,6 +271,7 @@ export class AuthController {
     },
   })
   @Post('refresh')
+  @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Rotate the refresh token and issue a new token pair',
@@ -327,6 +331,7 @@ export class AuthController {
     },
   })
   @Post('verify-signup-otp')
+  @Post('verify-signup-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify signup OTP and complete registration' })
   @ApiBody({ type: VerifySignupOtpDto })
@@ -351,6 +356,7 @@ export class AuthController {
       limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
     },
   })
+  @Post('resend-signup-otp')
   @Post('resend-signup-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Resend signup verification OTP' })

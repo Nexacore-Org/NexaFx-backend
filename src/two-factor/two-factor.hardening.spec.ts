@@ -42,6 +42,7 @@ describe('TwoFactorService hardening', () => {
   const usersService = {
     findById: jest.fn(),
     updateByUserId: jest.fn().mockResolvedValue(undefined),
+    bumpTokenVersion: jest.fn().mockResolvedValue(undefined),
     incrementTwoFactorFailedAttempts: jest.fn().mockResolvedValue(1),
     acceptTotpStep: jest.fn().mockResolvedValue(true),
   };
@@ -56,7 +57,9 @@ describe('TwoFactorService hardening', () => {
     delete: jest.fn().mockResolvedValue({ affected: 0 }),
     update: jest.fn().mockResolvedValue({ affected: 1 }),
   };
-  const auditLogsService = { logAuthEvent: jest.fn().mockResolvedValue(undefined) };
+  const auditLogsService = {
+    logAuthEvent: jest.fn().mockResolvedValue(undefined),
+  };
   const refreshTokensService = {
     revokeAllUserTokens: jest.fn().mockResolvedValue(undefined),
   };
@@ -72,7 +75,9 @@ describe('TwoFactorService hardening', () => {
     jest.clearAllMocks();
     configService.get.mockReturnValue(undefined);
     usersService.updateByUserId.mockResolvedValue(undefined);
-    usersService.incrementTwoFactorFailedAttempts.mockReset().mockResolvedValue(1);
+    usersService.incrementTwoFactorFailedAttempts
+      .mockReset()
+      .mockResolvedValue(1);
     usersService.acceptTotpStep.mockReset().mockResolvedValue(true);
 
     const module: TestingModule = await Test.createTestingModule({
@@ -135,9 +140,9 @@ describe('TwoFactorService hardening', () => {
     it('records the step of an accepted code', async () => {
       usersService.findById.mockResolvedValue(enabledUser());
 
-      await expect(service.verifyTotpCode('user-1', currentTotp())).resolves.toBe(
-        true,
-      );
+      await expect(
+        service.verifyTotpCode('user-1', currentTotp()),
+      ).resolves.toBe(true);
 
       const nowStep = Math.floor(Date.now() / 1000 / 30);
       expect(usersService.acceptTotpStep).toHaveBeenCalledWith(
@@ -175,11 +180,9 @@ describe('TwoFactorService hardening', () => {
         service.verifyTotpCode('user-1', currentTotp()),
       ).resolves.toBe(false);
 
-      expect(usersService.incrementTwoFactorFailedAttempts).toHaveBeenCalledWith(
-        'user-1',
-        5,
-        15,
-      );
+      expect(
+        usersService.incrementTwoFactorFailedAttempts,
+      ).toHaveBeenCalledWith('user-1', 5, 15);
     });
   });
 
@@ -199,9 +202,8 @@ describe('TwoFactorService hardening', () => {
     });
 
     it('honours TWO_FACTOR_MAX_FAILED_ATTEMPTS', async () => {
-      configService.get.mockImplementation(
-        (key: string) =>
-          key === 'TWO_FACTOR_MAX_FAILED_ATTEMPTS' ? '2' : undefined,
+      configService.get.mockImplementation((key: string) =>
+        key === 'TWO_FACTOR_MAX_FAILED_ATTEMPTS' ? '2' : undefined,
       );
       usersService.findById.mockResolvedValue(
         enabledUser({ twoFactorFailedAttempts: 1 }),
@@ -215,9 +217,8 @@ describe('TwoFactorService hardening', () => {
     });
 
     it('honours TWO_FACTOR_LOCKOUT_MINUTES', async () => {
-      configService.get.mockImplementation(
-        (key: string) =>
-          key === 'TWO_FACTOR_LOCKOUT_MINUTES' ? '30' : undefined,
+      configService.get.mockImplementation((key: string) =>
+        key === 'TWO_FACTOR_LOCKOUT_MINUTES' ? '30' : undefined,
       );
       usersService.findById.mockResolvedValue(
         enabledUser({ twoFactorFailedAttempts: 4 }),
@@ -364,7 +365,10 @@ describe('TwoFactorService hardening', () => {
       await service.generateSecret('user-1');
 
       usersService.findById.mockResolvedValue(
-        enabledUser({ isTwoFactorEnabled: false, pendingTwoFactorSecret: ENCRYPTED }),
+        enabledUser({
+          isTwoFactorEnabled: false,
+          pendingTwoFactorSecret: ENCRYPTED,
+        }),
       );
       await service.confirmTwoFactor('user-1', currentTotp());
 
@@ -374,7 +378,11 @@ describe('TwoFactorService hardening', () => {
       const actions = auditLogsService.logAuthEvent.mock.calls.map(
         (call) => call[1],
       );
-      expect(actions).toEqual(['TWO_FACTOR_SETUP', 'TWO_FACTOR_ENABLED', 'TWO_FACTOR_DISABLED']);
+      expect(actions).toEqual([
+        'TWO_FACTOR_SETUP',
+        'TWO_FACTOR_ENABLED',
+        'TWO_FACTOR_DISABLED',
+      ]);
     });
   });
 });

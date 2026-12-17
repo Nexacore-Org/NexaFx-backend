@@ -338,6 +338,54 @@ describe('Admin E2E Tests', () => {
     });
   });
 
+  describe('Admin KYC and data request query validation', () => {
+    it('rejects invalid KYC queue filters and pagination', async () => {
+      const requests = [
+        '/v1/admin/kyc?status=INVALID',
+        '/v1/admin/kyc?tier=BASIC',
+        '/v1/admin/kyc?page=0',
+        '/v1/admin/kyc?limit=101',
+      ];
+
+      for (const endpoint of requests) {
+        await request(app.getHttpServer())
+          .get(endpoint)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .expect(400);
+      }
+    });
+
+    it('validates data request filters and paginates the admin list', async () => {
+      await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?status=INVALID')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?limit=101')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+
+      const response = await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?page=1&limit=5')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+
+      expect(response.body.data.meta).toEqual(
+        expect.objectContaining({ page: 1, limit: 5 }),
+      );
+    });
+
+    it('rejects invalid filters for a user data request list', async () => {
+      await request(app.getHttpServer())
+        .get(
+          '/v1/admin/users/00000000-0000-0000-0000-000000000000/data-requests?type=INVALID',
+        )
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+    });
+  });
+
   describe('Access Control', () => {
     it('should deny access to /admin/metrics without authorization', async () => {
       await request(app.getHttpServer()).get('/v1/admin/metrics').expect(401);

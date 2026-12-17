@@ -75,6 +75,10 @@ export class Transaction {
   @Column({ type: 'varchar', length: 255, nullable: true })
   stellarTxHash: string | null;
 
+  @Index({ unique: true, where: '"stripeTransactionId" IS NOT NULL' })
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  stripeTransactionId: string | null;
+
   @Column({ type: 'text', nullable: true })
   failureReason: string | null;
 

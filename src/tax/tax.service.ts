@@ -5,7 +5,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import Decimal from 'decimal.js';
@@ -44,6 +44,7 @@ export class TaxService {
     private readonly exchangeRatesService: ExchangeRatesService,
     @InjectQueue(TAX_QUEUE)
     private readonly taxQueue: Queue,
+    private readonly dataSource: DataSource,
   ) {}
 
   /**
@@ -66,7 +67,7 @@ export class TaxService {
       return;
     }
 
-    // Check if we already processed this transaction for tax
+    // Ensure idempotency
     const alreadyProcessed = await this.taxEventRepository.findOne({
       where: { transactionId },
     });
@@ -281,74 +282,81 @@ export class TaxService {
     disposalQty: Decimal,
     disposalPriceUsd: Decimal,
   ): Promise<void> {
-    const lots = await this.costBasisLotRepository.find({
-      where: { userId, currency: disposalCurrency.toUpperCase() },
-      order: { acquiredAt: 'ASC' },
+    await this.dataSource.transaction(async (manager) => {
+      // Serialize lot consumption per user
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
+
+      const lots = await manager
+        .getRepository(CostBasisLot)
+        .createQueryBuilder('lot')
+        .setLock('pessimistic_write')
+        .where('lot.userId = :userId', { userId })
+        .andWhere('lot.currency = :currency', { currency: disposalCurrency.toUpperCase() })
+        .orderBy('lot.acquiredAt', 'ASC')
+        .getMany();
+
+      let remainingToDispose = disposalQty;
+
+      for (const lot of lots) {
+        const lotRemaining = new Decimal(lot.remainingQuantity);
+        if (lotRemaining.isZero()) continue;
+        if (remainingToDispose.isZero()) break;
+
+        const matchQty = Decimal.min(remainingToDispose, lotRemaining);
+
+        lot.remainingQuantity = lotRemaining.minus(matchQty).toFixed(8);
+        await manager.getRepository(CostBasisLot).save(lot);
+
+        const lotTotalQty = new Decimal(lot.quantity);
+        const lotCostBasisUsd = new Decimal(lot.costBasisUsd);
+        const costBasisUsd = matchQty.mul(lotCostBasisUsd.div(lotTotalQty));
+
+        const proceedsUsd = matchQty.mul(disposalPriceUsd);
+        const gainLossUsd = proceedsUsd.minus(costBasisUsd);
+
+        const holdingPeriodDays = Math.ceil(
+          (transaction.createdAt.getTime() - lot.acquiredAt.getTime()) /
+            (1000 * 60 * 60 * 24),
+        );
+
+        const taxEvent = manager.getRepository(TaxEvent).create({
+          userId,
+          transactionId: transaction.id,
+          eventType: TaxEventType.DISPOSAL,
+          currency: disposalCurrency.toUpperCase(),
+          quantity: matchQty.toFixed(8),
+          priceUsdAtEvent: disposalPriceUsd.toFixed(8),
+          costBasisUsd: costBasisUsd.toFixed(8),
+          proceedsUsd: proceedsUsd.toFixed(8),
+          gainLossUsd: gainLossUsd.toFixed(8),
+          holdingPeriodDays,
+          acquiredAt: lot.acquiredAt,
+          taxYear: transaction.createdAt.getFullYear(),
+        } as Partial<TaxEvent>);
+        await manager.getRepository(TaxEvent).save(taxEvent);
+
+        remainingToDispose = remainingToDispose.minus(matchQty);
+      }
+
+      if (remainingToDispose.greaterThan(0)) {
+        const proceedsUsd = remainingToDispose.mul(disposalPriceUsd);
+        const taxEvent = manager.getRepository(TaxEvent).create({
+          userId,
+          transactionId: transaction.id,
+          eventType: TaxEventType.DISPOSAL,
+          currency: disposalCurrency.toUpperCase(),
+          quantity: remainingToDispose.toFixed(8),
+          priceUsdAtEvent: disposalPriceUsd.toFixed(8),
+          costBasisUsd: '0.00000000',
+          proceedsUsd: proceedsUsd.toFixed(8),
+          gainLossUsd: proceedsUsd.toFixed(8),
+          holdingPeriodDays: null,
+          acquiredAt: null,
+          taxYear: transaction.createdAt.getFullYear(),
+        } as Partial<TaxEvent>);
+        await manager.getRepository(TaxEvent).save(taxEvent);
+      }
     });
-
-    let remainingToDispose = disposalQty;
-
-    for (const lot of lots) {
-      const lotRemaining = new Decimal(lot.remainingQuantity);
-      if (lotRemaining.isZero()) continue;
-      if (remainingToDispose.isZero()) break;
-
-      const matchQty = Decimal.min(remainingToDispose, lotRemaining);
-
-      // Update remaining quantity in database lot
-      lot.remainingQuantity = lotRemaining.minus(matchQty).toFixed(8);
-      await this.costBasisLotRepository.save(lot);
-
-      const lotTotalQty = new Decimal(lot.quantity);
-      const lotCostBasisUsd = new Decimal(lot.costBasisUsd);
-      const costBasisUsd = matchQty.mul(lotCostBasisUsd.div(lotTotalQty));
-
-      const proceedsUsd = matchQty.mul(disposalPriceUsd);
-      const gainLossUsd = proceedsUsd.minus(costBasisUsd);
-
-      const holdingPeriodDays = Math.ceil(
-        (transaction.createdAt.getTime() - lot.acquiredAt.getTime()) /
-          (1000 * 60 * 60 * 24),
-      );
-
-      const taxEvent = this.taxEventRepository.create({
-        userId,
-        transactionId: transaction.id,
-        eventType: TaxEventType.DISPOSAL,
-        currency: disposalCurrency.toUpperCase(),
-        quantity: matchQty.toFixed(8),
-        priceUsdAtEvent: disposalPriceUsd.toFixed(8),
-        costBasisUsd: costBasisUsd.toFixed(8),
-        proceedsUsd: proceedsUsd.toFixed(8),
-        gainLossUsd: gainLossUsd.toFixed(8),
-        holdingPeriodDays,
-        acquiredAt: lot.acquiredAt,
-        taxYear: transaction.createdAt.getFullYear(),
-      });
-      await this.taxEventRepository.save(taxEvent);
-
-      remainingToDispose = remainingToDispose.minus(matchQty);
-    }
-
-    // Handle remaining portion when user didn't have enough lots (e.g. short sale or incomplete historical lots)
-    if (remainingToDispose.greaterThan(0)) {
-      const proceedsUsd = remainingToDispose.mul(disposalPriceUsd);
-      const taxEvent = this.taxEventRepository.create({
-        userId,
-        transactionId: transaction.id,
-        eventType: TaxEventType.DISPOSAL,
-        currency: disposalCurrency.toUpperCase(),
-        quantity: remainingToDispose.toFixed(8),
-        priceUsdAtEvent: disposalPriceUsd.toFixed(8),
-        costBasisUsd: '0.00000000',
-        proceedsUsd: proceedsUsd.toFixed(8),
-        gainLossUsd: proceedsUsd.toFixed(8),
-        holdingPeriodDays: null,
-        acquiredAt: null,
-        taxYear: transaction.createdAt.getFullYear(),
-      });
-      await this.taxEventRepository.save(taxEvent);
-    }
   }
 
   /**

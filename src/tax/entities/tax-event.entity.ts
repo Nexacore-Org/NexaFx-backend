@@ -17,6 +17,7 @@ export enum TaxEventType {
 
 @Index(['userId', 'taxYear'])
 @Index(['userId', 'currency'])
+@Index(['transactionId', 'eventType', 'currency'], { unique: true })
 @Entity('tax_events')
 export class TaxEvent {
   @PrimaryGeneratedColumn('uuid')

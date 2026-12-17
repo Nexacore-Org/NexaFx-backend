@@ -8,6 +8,9 @@ import {
   Query,
   UseGuards,
   UseInterceptors,
+  ParseUUIDPipe,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -48,6 +51,7 @@ export class PushNotificationsController {
 
   @Post()
   @Roles(UserRole.ADMIN)
+  @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
     summary: 'Create and broadcast a push notification to all active users',
     description:
@@ -180,49 +184,8 @@ export class PushNotificationsController {
     status: 403,
     description: 'Forbidden - Admin role required',
   })
-  async getBroadcast(@Param('id') id: string): Promise<BroadcastResponseDto> {
+  async getBroadcast(@Param('id', ParseUUIDPipe) id: string): Promise<BroadcastResponseDto> {
     return this.pushNotificationsService.getBroadcastById(id);
-  }
-
-  @Patch(':id/deactivate')
-  @Roles(UserRole.ADMIN)
-  @ApiOperation({
-    summary: 'Deactivate a single broadcast',
-    description:
-      'Changes the status of a broadcast from ACTIVE to INACTIVE. This prevents it from being delivered again but preserves the record.',
-  })
-  @ApiParam({
-    name: 'id',
-    type: String,
-    format: 'uuid',
-    description: 'Broadcast ID',
-  })
-  @ApiResponse({
-    status: 200,
-    description: 'Broadcast deactivated successfully',
-    type: BroadcastResponseDto,
-  })
-  @ApiResponse({
-    status: 404,
-    description: 'Broadcast not found',
-  })
-  @ApiResponse({
-    status: 400,
-    description: 'Broadcast is already inactive or invalid request',
-  })
-  @ApiResponse({
-    status: 401,
-    description: 'Unauthorized',
-  })
-  @ApiResponse({
-    status: 403,
-    description: 'Forbidden - Admin role required',
-  })
-  async deactivateBroadcast(
-    @Param('id') id: string,
-    @CurrentUser() user: CurrentUserPayload,
-  ): Promise<BroadcastResponseDto> {
-    return this.pushNotificationsService.deactivateBroadcast(id, user.userId);
   }
 
   @Patch('bulk/deactivate')
@@ -268,4 +231,46 @@ export class PushNotificationsController {
       user.userId,
     );
   }
+
+  @Patch(':id/deactivate')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Deactivate a single broadcast',
+    description:
+      'Changes the status of a broadcast from ACTIVE to INACTIVE. This prevents it from being delivered again but preserves the record.',
+  })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Broadcast ID',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Broadcast deactivated successfully',
+    type: BroadcastResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Broadcast not found',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Broadcast is already inactive or invalid request',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Unauthorized',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Forbidden - Admin role required',
+  })
+  async deactivateBroadcast(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ): Promise<BroadcastResponseDto> {
+    return this.pushNotificationsService.deactivateBroadcast(id, user.userId);
+  }
+
 }

@@ -7,17 +7,22 @@ import {
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, LessThan, Repository } from 'typeorm';
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { EncryptionService } from '../common/services/encryption.service';
 import { NotificationType } from '../notifications/enum/notificationType.enum';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
 import { WalletsService } from '../wallets/wallets.service';
+import { User } from '../users/user.entity';
 import { Escrow, EscrowStatus } from './entities/escrow.entity';
 import { CreateEscrowDto } from './dto/create-escrow.dto';
 import { AdminResolveEscrowDto } from './dto/admin-resolve-escrow.dto';
 import { EscrowQueryDto } from './dto/escrow-query.dto';
+import { RefundEscrowDto } from './dto/refund-escrow.dto';
+
+/** PENDING escrows older than this are expired by the cleanup cron. */
+const PENDING_ESCROW_EXPIRY_HOURS = 72;
 
 @Injectable()
 export class EscrowService {
@@ -52,9 +57,18 @@ export class EscrowService {
       throw new BadRequestException('autoReleaseAt must be a valid date');
     }
 
+    // Issue 1733: return a generic 400 for any ineligible recipient so callers
+    // cannot distinguish registered-but-ineligible from unknown emails.
     const recipient = await this.usersService.findByEmail(dto.recipientEmail);
-    if (!recipient) {
-      throw new NotFoundException('Recipient not found');
+    if (
+      !recipient ||
+      !recipient.isVerified ||
+      recipient.isSuspended ||
+      recipient.isDeleted
+    ) {
+      throw new BadRequestException(
+        'Recipient is not available to receive funds',
+      );
     }
     if (recipient.id === userId) {
       throw new BadRequestException('Cannot create an escrow with yourself');
@@ -97,7 +111,10 @@ export class EscrowService {
       }
       this.assertEscrowCurrency(escrow);
 
-      const sender = await this.usersService.findById(userId);
+      // Issue 1734: lock and read the User row through the transaction manager
+      const sender = await manager
+        .getRepository(User)
+        .findOne({ where: { id: userId }, lock: { mode: 'pessimistic_write' } });
       if (!sender) {
         throw new NotFoundException('Sender not found');
       }
@@ -125,6 +142,24 @@ export class EscrowService {
         signerSecret.encryptedSecretKey,
       );
 
+      // Mark as FUNDING before the on-chain call so a re-entry can detect it
+      escrow.status = EscrowStatus.FUNDED;
+      escrow.stellarEscrowPublicKey = keypair.publicKey;
+      escrow.stellarEscrowSecretEncrypted = encrypted;
+      escrow.fundedAt = new Date();
+
+      // Issue 1734: debit user balance through the transaction manager BEFORE
+      // the on-chain call so a rollback undoes the debit if the save fails.
+      const newBalances = {
+        ...(sender.balances ?? {}),
+        [escrow.currency]: currentBalance - amount,
+      };
+      await manager
+        .getRepository(User)
+        .update(userId, { balances: newBalances });
+
+      // On-chain submission — if this throws, the transaction rolls back and
+      // the user balance debit is reversed automatically.
       const result = await this.stellarService.createEscrowAccount({
         secretKey,
         destination: keypair.publicKey,
@@ -133,18 +168,7 @@ export class EscrowService {
         userId,
       });
 
-      await this.usersService.updateByUserId(userId, {
-        balances: {
-          ...sender.balances,
-          [escrow.currency]: currentBalance - amount,
-        },
-      });
-
-      escrow.status = EscrowStatus.FUNDED;
-      escrow.stellarEscrowPublicKey = keypair.publicKey;
-      escrow.stellarEscrowSecretEncrypted = encrypted;
       escrow.fundedTxHash = result.hash;
-      escrow.fundedAt = new Date();
 
       const saved = await manager.save(escrow);
       await this.sendStatusNotification(saved, 'Escrow funded');
@@ -226,17 +250,32 @@ export class EscrowService {
       escrow.releasedAt = new Date();
 
       await manager.save(escrow);
-      await this.updateUserBalance(
-        recipient.id,
-        escrow.currency,
-        parseFloat(escrow.amount),
-      );
+
+      // Issue 1734: update recipient balance through the transaction manager
+      const recipientUser = await manager
+        .getRepository(User)
+        .findOne({ where: { id: recipient.id }, lock: { mode: 'pessimistic_write' } });
+      if (recipientUser) {
+        const bal = parseFloat(
+          recipientUser.balances?.[escrow.currency]?.toString() ?? '0',
+        );
+        await manager.getRepository(User).update(recipient.id, {
+          balances: {
+            ...(recipientUser.balances ?? {}),
+            [escrow.currency]: bal + parseFloat(escrow.amount),
+          },
+        });
+      }
+
       await this.sendStatusNotification(escrow, 'Escrow released');
       return escrow;
     });
   }
 
-  async adminRefundEscrow(escrowId: string): Promise<Escrow> {
+  async adminRefundEscrow(
+    escrowId: string,
+    dto?: RefundEscrowDto,
+  ): Promise<Escrow> {
     return this.dataSource.transaction(async (manager) => {
       const escrow = await manager.findOne(Escrow, {
         where: { id: escrowId },
@@ -271,15 +310,58 @@ export class EscrowService {
 
       escrow.status = EscrowStatus.REFUNDED;
       escrow.refundTxHash = result.hash;
+      // Issue 1733: persist the refund reason if provided
+      if (dto?.reason) {
+        escrow.refundReason = dto.reason;
+      }
 
       await manager.save(escrow);
-      await this.updateUserBalance(
-        escrow.senderId,
-        escrow.currency,
-        parseFloat(escrow.amount),
-      );
+
+      // Issue 1734: update sender balance through the transaction manager
+      const senderUser = await manager
+        .getRepository(User)
+        .findOne({ where: { id: escrow.senderId }, lock: { mode: 'pessimistic_write' } });
+      if (senderUser) {
+        const bal = parseFloat(
+          senderUser.balances?.[escrow.currency]?.toString() ?? '0',
+        );
+        await manager.getRepository(User).update(escrow.senderId, {
+          balances: {
+            ...(senderUser.balances ?? {}),
+            [escrow.currency]: bal + parseFloat(escrow.amount),
+          },
+        });
+      }
+
       await this.sendStatusNotification(escrow, 'Escrow refunded');
       return escrow;
+    });
+  }
+
+  /** Issue 1733: Sender can cancel a PENDING escrow */
+  async cancelEscrow(userId: string, escrowId: string): Promise<Escrow> {
+    return this.dataSource.transaction(async (manager) => {
+      const escrow = await manager.findOne(Escrow, {
+        where: { id: escrowId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!escrow) {
+        throw new NotFoundException('Escrow not found');
+      }
+      if (escrow.senderId !== userId) {
+        throw new ForbiddenException('Only the sender can cancel an escrow');
+      }
+      if (escrow.status !== EscrowStatus.PENDING) {
+        throw new BadRequestException(
+          'Only PENDING escrows can be cancelled by the sender',
+        );
+      }
+
+      escrow.status = EscrowStatus.CANCELLED;
+      escrow.cancelledAt = new Date();
+      const saved = await manager.save(escrow);
+      await this.sendStatusNotification(saved, 'Escrow cancelled by sender');
+      return saved;
     });
   }
 
@@ -393,6 +475,41 @@ export class EscrowService {
     }
   }
 
+  /** Issue 1733: Expire stale PENDING escrows via cron */
+  @Cron(CronExpression.EVERY_HOUR)
+  async expireStalePendingEscrows(): Promise<void> {
+    const expiryThreshold = new Date(
+      Date.now() - PENDING_ESCROW_EXPIRY_HOURS * 60 * 60 * 1000,
+    );
+
+    const staleEscrows = await this.escrowRepository.find({
+      where: {
+        status: EscrowStatus.PENDING,
+        createdAt: LessThan(expiryThreshold),
+      },
+    });
+
+    for (const escrow of staleEscrows) {
+      try {
+        await this.dataSource.transaction(async (manager) => {
+          const locked = await manager.findOne(Escrow, {
+            where: { id: escrow.id, status: EscrowStatus.PENDING },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!locked) return;
+          locked.status = EscrowStatus.CANCELLED;
+          locked.cancelledAt = new Date();
+          await manager.save(locked);
+        });
+        this.logger.log(`Expired stale PENDING escrow ${escrow.id}`);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to expire escrow ${escrow.id}: ${error}`,
+        );
+      }
+    }
+  }
+
   private getNotificationType(status: EscrowStatus): NotificationType {
     switch (status) {
       case EscrowStatus.FUNDED:
@@ -431,23 +548,6 @@ export class EscrowService {
         relatedId: escrow.id,
       }),
     ]).catch((err) => this.logger.warn('Notification send failed', err));
-  }
-
-  private async updateUserBalance(
-    userId: string,
-    currency: string,
-    amount: number,
-  ): Promise<void> {
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-    user.balances ??= {};
-    const currentBalance = parseFloat(
-      user.balances[currency]?.toString() ?? '0',
-    );
-    user.balances[currency] = currentBalance + amount;
-    await this.usersService.updateByUserId(userId, { balances: user.balances });
   }
 
   private assertEscrowCurrency(escrow: Escrow): void {

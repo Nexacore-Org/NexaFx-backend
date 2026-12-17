@@ -159,7 +159,12 @@ export class TransactionsController {
     @Query('amount') amount: number,
     @Query('mode') mode: 'strict-send' | 'strict-receive' = 'strict-send',
   ) {
-    return this.transactionsService.getSwapPreview(from, to, amount, mode);
+    return this.transactionsService.getSwapPreview(
+      from,
+      to,
+      typeof amount === 'string' ? Number(amount) : amount,
+      mode,
+    );
   }
 
   @Post(':id/verify')

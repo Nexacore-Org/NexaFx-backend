@@ -13,6 +13,7 @@ import {
   LessThanOrEqual,
 } from 'typeorm';
 import { User, UserRole, UserPlan } from '../users/user.entity';
+import { UsersService } from '../users/users.service';
 import {
   Transaction,
   TransactionStatus,
@@ -86,6 +87,7 @@ export class AdminService {
     private readonly migrationSnapshotRepository: Repository<MigrationSnapshot>,
     private readonly dataSource: DataSource,
     private readonly transactionsService: TransactionsService,
+    private readonly usersService: UsersService,
   ) {}
 
   async listTransactionLimits() {
@@ -477,9 +479,7 @@ export class AdminService {
       throw new BadRequestException('User is already suspended');
     }
 
-    user.isSuspended = true;
-    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
-    await this.userRepository.save(user);
+    await this.usersService.bumpTokenVersion(id, { isSuspended: true });
 
     await this.auditLogsService.logAuthEvent(
       adminId,

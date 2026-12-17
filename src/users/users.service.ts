@@ -89,6 +89,21 @@ export class UsersService {
     await this.userRepository.update(userId, updateData);
   }
 
+  async bumpTokenVersion(
+    userId: string,
+    updateData: Partial<User> = {},
+  ): Promise<void> {
+    await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({
+        ...updateData,
+        tokenVersion: () => 'COALESCE("tokenVersion", 0) + 1',
+      })
+      .where('id = :userId', { userId })
+      .execute();
+  }
+
   async createUser(params: {
     email: string;
     password?: string;
@@ -171,9 +186,7 @@ export class UsersService {
     const attempts = Number(result?.raw?.[0]?.failedLoginAttempts ?? 0);
 
     if (attempts >= maxAttempts) {
-      const lockedUntil = new Date(
-        Date.now() + lockoutMinutes * 60_000,
-      );
+      const lockedUntil = new Date(Date.now() + lockoutMinutes * 60_000);
       await this.userRepository.update(userId, {
         failedLoginAttempts: 0,
         lockedUntil,

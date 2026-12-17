@@ -25,6 +25,7 @@ import { Notification } from './notifications/entities/notification.entity';
 import { RateLimitConfig } from './users/rate-limit-config.entity';
 import { PasswordResetAttempt } from './auth/entities/password-reset-attempt.entity';
 import { OAuthAccount } from './auth/entities/oauth-account.entity';
+import { REDIS_CLIENT } from './modules/redis/redis.constants';
 import { OtpsService } from './otps/otps.service';
 import { RefreshTokensService } from './tokens/refresh-tokens.service';
 import { OtpDeliveryService } from './auth/email/otp-delivery.service';
@@ -159,6 +160,13 @@ describe('I18n Acceptance Criteria', () => {
           {
             provide: getRepositoryToken(OAuthAccount),
             useValue: {},
+          },
+          {
+            provide: REDIS_CLIENT,
+            useValue: {
+              eval: jest.fn().mockResolvedValue(1),
+              set: jest.fn().mockResolvedValue('OK'),
+            },
           },
         ],
       }).compile();

@@ -1,4 +1,8 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
@@ -8,6 +12,7 @@ export interface JwtPayload {
   sub: string;
   email: string;
   role: string;
+  authStage?: 'partial_auth';
 }
 
 @Injectable()
@@ -36,10 +41,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('User not found');
     }
 
+    if (user.isSuspended) {
+      throw new ForbiddenException('Account is suspended');
+    }
+
+    if (user.isDeleted) {
+      throw new UnauthorizedException('Account has been deleted');
+    }
+
     return {
       userId: user.id,
       email: user.email,
       role: user.role,
+      authStage: payload.authStage,
     };
   }
 }

@@ -1,14 +1,25 @@
-import { Controller, Post, Body, HttpCode, HttpStatus } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Body,
+  HttpCode,
+  HttpStatus,
+  Request,
+  Req,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
 import { LoginDto } from './dto/login.dto';
 import { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
+import { VerifyTwoFactorDto } from './dto/verify-2fa.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { SignupDto } from './dto/signup.dto';
 import { VerifySignupOtpDto } from './dto/verify-signup-otp.dto';
 import { VerifySignupResponseDto } from './dto/signup-response.dto';
+import { VerifyLoginOtpResponseDto } from './dto/signup-response.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { Throttle } from '@nestjs/throttler';
 // import { ConfigService } from '@nestjs/config';
 
@@ -53,20 +64,34 @@ export class AuthController {
   @ApiBody({ type: VerifyLoginOtpDto })
   @ApiResponse({
     status: 200,
-    description: 'OTP verified successfully, tokens issued',
-    schema: {
-      type: 'object',
-      properties: {
-        accessToken: { type: 'string' },
-        refreshToken: { type: 'string' },
-        expiresIn: { type: 'number' },
-      },
-    },
+    description:
+      'OTP verified. Returns full auth tokens + user object (including name) when no 2FA is required, or a twoFactorToken challenge when 2FA is enabled.',
+    type: VerifyLoginOtpResponseDto,
   })
   @ApiResponse({ status: 401, description: 'Invalid or expired OTP' })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
   async verifyLoginOtp(@Body() verifyDto: VerifyLoginOtpDto) {
     return this.authService.verifyLoginOtp(verifyDto);
+  }
+
+  @Public()
+  @Post('verify-2fa')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Verify authenticator app TOTP and receive access tokens',
+  })
+  @ApiBody({ type: VerifyTwoFactorDto })
+  @ApiResponse({
+    status: 200,
+    description: '2FA verified. Returns full auth tokens + user object (including name).',
+    type: VerifyLoginOtpResponseDto,
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Invalid or expired 2FA token/code',
+  })
+  async verifyTwoFactor(@Body() verifyDto: VerifyTwoFactorDto) {
+    return this.authService.verifyTwoFactor(verifyDto);
   }
 
   @Public()
@@ -96,9 +121,21 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Reset password using OTP' })
+  @ApiOperation({
+    summary: 'Reset password using OTP',
+    description:
+      'Completes the password-reset flow. Call POST /auth/forgot-password first ' +
+      'to receive a 6-digit OTP by email, then submit that OTP here together with ' +
+      'the registered email and the desired new password.',
+  })
   @ApiBody({ type: ResetPasswordDto })
   @ApiResponse({
     status: 200,
@@ -110,8 +147,33 @@ export class AuthController {
       },
     },
   })
-  @ApiResponse({ status: 401, description: 'Invalid or expired OTP' })
-  @ApiResponse({ status: 400, description: 'Invalid request body' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Validation failed — one or more fields are missing or invalid. ' +
+      'The response body contains an `errors` array with per-field messages.',
+    schema: {
+      type: 'object',
+      properties: {
+        success: { type: 'boolean', example: false },
+        statusCode: { type: 'number', example: 400 },
+        message: { type: 'string', example: 'Validation failed' },
+        errors: {
+          type: 'array',
+          items: { type: 'string' },
+          example: [
+            'email must be a valid email address',
+            'otp must be exactly 6 characters',
+            'newPassword must be at least 12 characters',
+          ],
+        },
+      },
+    },
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Invalid or expired OTP, or account not found',
+  })
   async resetPassword(@Body() resetDto: ResetPasswordDto) {
     return this.authService.resetPassword(resetDto);
   }
@@ -120,15 +182,7 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh access token' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        refreshToken: { type: 'string' },
-      },
-      required: ['refreshToken'],
-    },
-  })
+  @ApiBody({ type: RefreshTokenDto })
   @ApiResponse({
     status: 200,
     description: 'New access token issued',
@@ -141,8 +195,8 @@ export class AuthController {
     },
   })
   @ApiResponse({ status: 401, description: 'Invalid or expired refresh token' })
-  async refreshToken(@Body('refreshToken') refreshToken: string) {
-    return this.authService.refreshAccessToken(refreshToken);
+  async refreshToken(@Body() dto: RefreshTokenDto) {
+    return this.authService.refreshAccessToken(dto.refreshToken);
   }
 
   @Public()
@@ -209,5 +263,50 @@ export class AuthController {
   @ApiResponse({ status: 400, description: 'Invalid request body' })
   async resendSignupOtp(@Body() dto: ForgotPasswordDto) {
     return this.authService.resendSignupOtp(dto.email);
+  }
+
+  @Post('logout')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logout current session' })
+  @ApiResponse({
+    status: 200,
+    description: 'Logout successful',
+    schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string' },
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async logout(@Req() req: any) {
+    const userId = req.user.userId;
+    const tokenId = req.user.jti; // JWT ID
+    const ipAddress = req.ip || req.connection.remoteAddress;
+    const userAgent = req.get('User-Agent');
+
+    return this.authService.logout(userId, tokenId, ipAddress, userAgent);
+  }
+
+  @Post('logout-all')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logout from all devices' })
+  @ApiResponse({
+    status: 200,
+    description: 'Logout from all devices successful',
+    schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string' },
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async logoutAllDevices(@Req() req: any) {
+    const userId = req.user.userId;
+    const ipAddress = req.ip || req.connection.remoteAddress;
+    const userAgent = req.get('User-Agent');
+
+    return this.authService.logoutAllDevices(userId, ipAddress, userAgent);
   }
 }

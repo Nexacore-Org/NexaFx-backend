@@ -2,18 +2,49 @@ import {
   Injectable,
   ConflictException,
   NotFoundException,
+  Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
-import { User, UserRole } from './user.entity';
-import { UpdateProfileDto, ProfileResponseDto } from './dto';
+import { User, UserRole, UserPlan } from './user.entity';
+import {
+  UpdateProfileDto,
+  ProfileResponseDto,
+  WalletBalancesResponseDto,
+  WalletPortfolioResponseDto,
+  PortfolioHoldingDto,
+} from './dto';
+import { StellarService } from '../blockchain/stellar/stellar.service';
+import { WalletBalanceResult } from '../blockchain/stellar/stellar.types';
+import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
+import { RateLimitConfig } from './rate-limit-config.entity';
+import { ThrottlerStorageService } from '@nestjs/throttler';
+import { NotificationPreferenceService } from '../notifications/services/notification-preference.service';
+
+interface WalletBalancesCacheEntry {
+  expiresAt: number;
+  payload: Omit<WalletBalancesResponseDto, 'cached'>;
+}
 
 @Injectable()
 export class UsersService {
+  private readonly logger = new Logger(UsersService.name);
+  private readonly walletBalancesCache = new Map<
+    string,
+    WalletBalancesCacheEntry
+  >();
+  private readonly walletBalancesTtlMs = 30_000;
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
+    @InjectRepository(RateLimitConfig)
+    private readonly rateLimitConfigRepository: Repository<RateLimitConfig>,
+    private readonly stellarService: StellarService,
+    private readonly exchangeRatesService: ExchangeRatesService,
+    private readonly throttlerStorageService: ThrottlerStorageService,
+    private readonly notificationPreferenceService: NotificationPreferenceService,
   ) {}
 
   async findByEmail(email: string): Promise<User | null> {
@@ -31,6 +62,12 @@ export class UsersService {
   async findByPhone(phone: string): Promise<User | null> {
     return this.userRepository.findOne({
       where: { phone },
+    });
+  }
+
+  async findByReferralCode(referralCode: string): Promise<User | null> {
+    return this.userRepository.findOne({
+      where: { referralCode: referralCode.toUpperCase().trim() },
     });
   }
 
@@ -53,8 +90,12 @@ export class UsersService {
     phone?: string;
     walletPublicKey: string;
     walletSecretKeyEncrypted: string;
+    referralCode: string;
+    referredBy?: string | null;
     role?: UserRole;
-  }): Promise<Omit<User, 'password' | 'walletSecretKeyEncrypted'>> {
+  }): Promise<
+    Omit<User, 'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret'>
+  > {
     const normalizedEmail = params.email.toLowerCase().trim();
 
     const existingUser = await this.findByEmail(normalizedEmail);
@@ -80,15 +121,19 @@ export class UsersService {
       phone: params.phone || null,
       walletPublicKey: params.walletPublicKey,
       walletSecretKeyEncrypted: params.walletSecretKeyEncrypted,
+      referralCode: params.referralCode.toUpperCase().trim(),
+      referredBy: params.referredBy ?? null,
       role: params.role || UserRole.USER,
       isVerified: false,
     });
 
     const savedUser = await this.userRepository.save(user);
+    await this.notificationPreferenceService.createDefaults(savedUser.id);
 
     const {
       password: _,
       walletSecretKeyEncrypted: __,
+      twoFactorSecret: ___,
       ...userWithoutSecrets
     } = savedUser;
     return userWithoutSecrets;
@@ -146,10 +191,163 @@ export class UsersService {
     return this.excludeSecrets(user);
   }
 
+  async getWalletBalances(
+    userId: string,
+    forceRefresh = false,
+  ): Promise<WalletBalancesResponseDto> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    const now = Date.now();
+    const cached = this.walletBalancesCache.get(user.id);
+    if (!forceRefresh && cached && cached.expiresAt > now) {
+      return {
+        ...cached.payload,
+        cached: true,
+      };
+    }
+
+    const rawBalances = await this.stellarService.getWalletBalances(
+      user.walletPublicKey,
+    );
+
+    const balances = await Promise.all(
+      rawBalances.map((balance) => this.mapWalletBalance(balance)),
+    );
+
+    const totalValueUSD = this.roundToTwo(
+      balances.reduce((sum, balance) => sum + balance.valueUSD, 0),
+    );
+    const totalValueNGN = this.roundToTwo(
+      balances.reduce((sum, balance) => sum + balance.valueNGN, 0),
+    );
+
+    const payload: Omit<WalletBalancesResponseDto, 'cached'> = {
+      walletPublicKey: user.walletPublicKey,
+      isFunded: rawBalances.length > 0,
+      balances,
+      totalValueUSD,
+      totalValueNGN,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    this.walletBalancesCache.set(user.id, {
+      payload,
+      expiresAt: now + this.walletBalancesTtlMs,
+    });
+
+    return {
+      ...payload,
+      cached: false,
+    };
+  }
+
+  async getWalletPortfolio(
+    userId: string,
+  ): Promise<WalletPortfolioResponseDto> {
+    const balancesPayload = await this.getWalletBalances(userId);
+    const total = balancesPayload.totalValueUSD;
+
+    const holdings: PortfolioHoldingDto[] = balancesPayload.balances.map(
+      (item) => ({
+        asset: item.asset,
+        balance: item.balance,
+        assetIssuer: item.assetIssuer,
+        valueUSD: item.valueUSD,
+        valueNGN: item.valueNGN,
+        percentageOfPortfolio:
+          total > 0 ? this.roundToTwo((item.valueUSD / total) * 100) : 0,
+      }),
+    );
+
+    return {
+      walletPublicKey: balancesPayload.walletPublicKey,
+      isFunded: balancesPayload.isFunded,
+      totalPortfolioValueUSD: balancesPayload.totalValueUSD,
+      totalPortfolioValueNGN: balancesPayload.totalValueNGN,
+      holdings,
+      fetchedAt: balancesPayload.fetchedAt,
+      cached: balancesPayload.cached,
+    };
+  }
+
+  async syncWalletBalanceSnapshots(): Promise<{
+    processed: number;
+    updated: number;
+    failed: number;
+  }> {
+    const users = await this.userRepository.find({
+      select: ['id', 'walletPublicKey', 'balances'],
+    });
+
+    let updated = 0;
+    let failed = 0;
+
+    for (const user of users) {
+      try {
+        const liveBalances = await this.stellarService.getWalletBalances(
+          user.walletPublicKey,
+        );
+        const snapshot = this.toSnapshotBalances(liveBalances);
+        await this.userRepository.update(user.id, {
+          balances: snapshot,
+          balanceLastSyncedAt: new Date(),
+        });
+        updated += 1;
+      } catch (error) {
+        failed += 1;
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Failed to sync wallet balances for user ${user.id}: ${errorMessage}`,
+        );
+      }
+    }
+
+    this.logger.log(
+      `Wallet balance sync completed: ${updated} synced, ${failed} failed out of ${users.length} processed`,
+    );
+
+    return {
+      processed: users.length,
+      updated,
+      failed,
+    };
+  }
+
+  async registerDeviceToken(userId: string, token: string): Promise<void> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    const currentTokens = user.fcmTokens || [];
+    if (!currentTokens.includes(token)) {
+      const updatedTokens = [...currentTokens, token];
+      await this.userRepository.update(userId, { fcmTokens: updatedTokens });
+    }
+  }
+
+  async removeDeviceToken(userId: string, token: string): Promise<void> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    const currentTokens = user.fcmTokens || [];
+    if (currentTokens.includes(token)) {
+      const updatedTokens = currentTokens.filter((t) => t !== token);
+      await this.userRepository.update(userId, { fcmTokens: updatedTokens });
+    }
+  }
+
   private excludeSecrets(user: User): ProfileResponseDto {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, walletSecretKeyEncrypted, ...profile } = user;
-    return profile as ProfileResponseDto;
+    const { password, walletSecretKeyEncrypted, twoFactorSecret, ...profile } =
+      user;
+    return profile;
   }
 
   async updateProfile(
@@ -185,6 +383,124 @@ export class UsersService {
       throw new NotFoundException('User not found');
     }
 
-    await this.userRepository.delete(userId);
+    await this.userRepository.update(userId, { isDeleted: true });
+  }
+
+  private async mapWalletBalance(balance: WalletBalanceResult): Promise<{
+    asset: string;
+    balance: string;
+    assetIssuer?: string;
+    valueUSD: number;
+    valueNGN: number;
+  }> {
+    const amount = parseFloat(balance.balance);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return {
+        asset: balance.asset,
+        balance: balance.balance,
+        assetIssuer: balance.assetIssuer,
+        valueUSD: 0,
+        valueNGN: 0,
+      };
+    }
+
+    const [usdRate, ngnRate] = await Promise.all([
+      this.getSafeRate(balance.asset, 'USD'),
+      this.getSafeRate(balance.asset, 'NGN'),
+    ]);
+
+    return {
+      asset: balance.asset,
+      balance: balance.balance,
+      assetIssuer: balance.assetIssuer,
+      valueUSD: this.roundToTwo(amount * usdRate),
+      valueNGN: this.roundToTwo(amount * ngnRate),
+    };
+  }
+
+  private async getSafeRate(from: string, to: string): Promise<number> {
+    try {
+      const rate = await this.exchangeRatesService.getRate(from, to);
+      return rate.rate;
+    } catch {
+      return 0;
+    }
+  }
+
+  private toSnapshotBalances(
+    balances: WalletBalanceResult[],
+  ): Record<string, number> {
+    const snapshot: Record<string, number> = {};
+
+    for (const balance of balances) {
+      const parsedBalance = parseFloat(balance.balance);
+      const safeBalance = Number.isFinite(parsedBalance) ? parsedBalance : 0;
+
+      const key = balance.assetIssuer
+        ? `${balance.asset}:${balance.assetIssuer}`
+        : balance.asset;
+
+      snapshot[key] = safeBalance;
+    }
+
+    return snapshot;
+  }
+
+  private roundToTwo(value: number): number {
+    return Number(value.toFixed(2));
+  }
+
+  async getRateLimitStatus(userId: string): Promise<{
+    plan: UserPlan;
+    limitPerMinute: number | null;
+    usedInCurrentWindow: number;
+    remaining: number | null;
+    resetAt: string | null;
+    isUnlimited: boolean;
+  }> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    // Get rate limit config for the user's plan
+    const config = await this.rateLimitConfigRepository.findOne({
+      where: { plan: user.plan },
+    });
+
+    const isUnlimited = !config || config.limitPerMinute === null;
+    const limitPerMinute = config?.limitPerMinute ?? 60; // fallback if no config
+
+    // Get current usage from throttler storage
+    // The key is constructed as 'user:${userId}' based on PlanThrottlerGuard's generateKey override
+    const key = `user:${userId}`;
+    const storageEntry = this.throttlerStorageService.storage.get(key);
+    let used = 0;
+    let resetAt: string | null = null;
+    if (storageEntry) {
+      // totalHits is a Map where key is throttler name (likely undefined for default)
+      // As we have only one throttler with no explicit name, its key is undefined
+      // Get the first value available
+      for (const val of storageEntry.totalHits.values()) {
+        used = val;
+        break;
+      }
+      // expiration timestamp in ms
+      if (storageEntry.expiresAt) {
+        resetAt = new Date(storageEntry.expiresAt).toISOString();
+      }
+    }
+
+    // Calculate remaining (null if unlimited)
+    const remaining = isUnlimited ? null : Math.max(0, limitPerMinute - used);
+
+    return {
+      plan: user.plan,
+      limitPerMinute: isUnlimited ? null : limitPerMinute,
+      usedInCurrentWindow: used,
+      remaining,
+      resetAt,
+      isUnlimited,
+    };
   }
 }

@@ -1,6 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { ConfigService } from '@nestjs/config';
 import { AuditLogsService } from './audit-logs.service';
 import { AuditLogsRepository } from './audit-logs.repository';
+import { AuditLogExportJobRepository } from './repositories/audit-log-export-job.repository';
+import { AuditLogScheduleRepository } from './repositories/audit-log-schedule.repository';
 import { AuditEntityType } from './enums/audit-entity-type.enum';
 
 describe('AuditLogsService', () => {
@@ -19,10 +22,25 @@ describe('AuditLogsService', () => {
           },
         },
         {
-          provide: 'REQUEST',
+          provide: AuditLogExportJobRepository,
           useValue: {
-            headers: {},
-            ip: '127.0.0.1',
+            createJob: jest.fn(),
+            updateJobStatus: jest.fn(),
+            getJob: jest.fn(),
+          },
+        },
+        {
+          provide: AuditLogScheduleRepository,
+          useValue: {
+            createSchedule: jest.fn(),
+            getDueSchedules: jest.fn(),
+            updateLastRun: jest.fn(),
+          },
+        },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn(),
           },
         },
       ],
@@ -42,20 +60,19 @@ describe('AuditLogsService', () => {
         userId: 'user-123',
         action: 'TEST_ACTION',
         entity: AuditEntityType.SYSTEM,
+        ipAddress: '127.0.0.1',
       };
 
       const mockLog = { id: 'log-123', ...createDto };
-      jest.spyOn(repository, 'createAuditLog').mockResolvedValue(mockLog as any);
+      jest
+        .spyOn(repository, 'createAuditLog')
+        .mockResolvedValue(mockLog as any);
 
       await service.createLog(createDto);
 
       expect(repository.createAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({
-          ...createDto,
-          ipAddress: '127.0.0.1',
-        }),
+        expect.objectContaining(createDto),
       );
     });
   });
 });
-

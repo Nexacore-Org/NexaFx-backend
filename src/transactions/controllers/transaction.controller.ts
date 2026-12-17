@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
   Body,
   Param,
   Query,
@@ -21,11 +22,13 @@ import { TransactionsService } from '../services/transaction.service';
 import {
   CreateDepositDto,
   CreateWithdrawalDto,
+  CreateSwapDto,
   TransactionQueryDto,
 } from '../dtos/transaction.dto';
 import {
   TransactionResponseDto,
   TransactionListResponseDto,
+  SwapResponseDto,
 } from '../dtos/transaction-response.dto';
 import { Roles } from '../../auth/decorators/roles.decorator';
 import { RolesGuard } from '../../auth/guards/roles.guard';
@@ -59,7 +62,7 @@ export class TransactionsController {
     @Body() createDepositDto: CreateDepositDto,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.createDeposit(
-      req.user.id,
+      req.user.userId,
       createDepositDto,
     );
   }
@@ -87,9 +90,54 @@ export class TransactionsController {
     @Body() createWithdrawalDto: CreateWithdrawalDto,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.createWithdrawal(
-      req.user.id,
+      req.user.userId,
       createWithdrawalDto,
     );
+  }
+
+  @Post('swap')
+  @ApiOperation({ summary: 'Initiate a currency swap transaction' })
+  @ApiBody({ type: CreateSwapDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Swap transaction created successfully',
+    type: SwapResponseDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Invalid request body, unsupported currency, or insufficient balance',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Unauthorized - Invalid or missing JWT token',
+  })
+  @ApiResponse({ status: 500, description: 'Blockchain transaction failed' })
+  async createSwap(
+    @Request() req,
+    @Body() createSwapDto: CreateSwapDto,
+  ): Promise<SwapResponseDto> {
+    return this.transactionsService.createSwap(
+      req.user.userId,
+      createSwapDto,
+      req.ip,
+      req.headers['user-agent'],
+    ) as unknown as SwapResponseDto;
+  }
+
+  @Get('swap/preview')
+  @ApiOperation({ summary: 'Preview a currency swap transaction' })
+  @ApiResponse({
+    status: 200,
+    description: 'Available swap paths and amounts',
+  })
+  async getSwapPreview(
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @Query('amount') amount: number,
+    @Query('mode') mode: 'strict-send' | 'strict-receive' = 'strict-send',
+  ) {
+    return this.transactionsService.getSwapPreview(from, to, amount, mode);
   }
 
   @Post(':id/verify')
@@ -116,8 +164,14 @@ export class TransactionsController {
   @ApiResponse({ status: 500, description: 'Blockchain verification failed' })
   async verifyTransaction(
     @Param('id') id: string,
+    @Request() req,
   ): Promise<TransactionResponseDto> {
-    return this.transactionsService.verifyTransaction(id);
+    return this.transactionsService.verifyTransaction(
+      id,
+      req.user.userId,
+      req.user.id,
+      req.user.role,
+    );
   }
 
   @Get()
@@ -127,6 +181,7 @@ export class TransactionsController {
     description: 'Paginated list of user transactions',
     type: TransactionListResponseDto,
   })
+  @ApiResponse({ status: 400, description: 'Bad Request' })
   @ApiResponse({
     status: 401,
     description: 'Unauthorized - Invalid or missing JWT token',
@@ -135,13 +190,13 @@ export class TransactionsController {
     @Request() req,
     @Query() query: TransactionQueryDto,
   ): Promise<TransactionListResponseDto> {
-    return this.transactionsService.findAllByUser(req.user.id, query);
+    return this.transactionsService.findAllByUser(req.user.userId, query);
   }
 
   @Get('pending')
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
-  @ApiOperation({ summary: 'Get all pending transactions (admin)' })
+  @ApiOperation({ summary: 'Get all pending transactions (Admin only)' })
   @ApiResponse({
     status: 200,
     description: 'List of all pending transactions',
@@ -177,6 +232,38 @@ export class TransactionsController {
     @Param('id') id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
-    return this.transactionsService.findOne(id, req.user.id);
+    return this.transactionsService.findOne(id, req.user.userId);
+  }
+
+  @Patch(':id/cancel')
+  @ApiOperation({ summary: 'Cancel a PENDING transaction' })
+  @ApiParam({
+    name: 'id',
+    description: 'Transaction UUID',
+    example: '550e8400-e29b-41d4-a716-446655440000',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Transaction cancelled successfully',
+    type: TransactionResponseDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Transaction is not in PENDING status',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Unauthorized - Invalid or missing JWT token',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Forbidden - Transaction does not belong to the user',
+  })
+  @ApiResponse({ status: 404, description: 'Transaction not found' })
+  async cancelTransaction(
+    @Param('id') id: string,
+    @Request() req,
+  ): Promise<TransactionResponseDto> {
+    return this.transactionsService.cancelTransaction(id, req.user.userId);
   }
 }

@@ -4,12 +4,16 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common';
+import { ThrottlerException } from '@nestjs/throttler';
 import { JwtService } from '@nestjs/jwt';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository, MoreThan } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { UsersService } from '../users/users.service';
 import { OtpsService } from '../otps/otps.service';
 import { OtpType } from '../otps/otp.entity';
+import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { RefreshTokensService } from '../tokens/refresh-tokens.service';
 import { OtpDeliveryService } from './email/otp-delivery.service';
 import { StellarService } from '../blockchain/stellar/stellar.service';
@@ -21,9 +25,14 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 import { SignupDto } from './dto/signup.dto';
 import { VerifySignupOtpDto } from './dto/verify-signup-otp.dto';
 import { VerifySignupResponseDto } from './dto/signup-response.dto';
+import { AuthUserResponseDto, VerifyLoginOtpResponseDto } from './dto/signup-response.dto';
+import { VerifyTwoFactorDto } from './dto/verify-2fa.dto';
 import { JwtPayload } from './strategies/jwt.strategy';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AuditAction } from '../audit-logs/enums/audit-action.enum';
+import { ReferralsService } from '../referrals/referrals.service';
+import { TwoFactorService } from '../two-factor/two-factor.service';
+import { WalletsService } from '../wallets/wallets.service';
 
 @Injectable()
 export class AuthService {
@@ -37,6 +46,11 @@ export class AuthService {
     private readonly stellarService: StellarService,
     private readonly encryptionService: EncryptionService,
     private readonly auditLogsService: AuditLogsService,
+    private readonly referralsService: ReferralsService,
+    private readonly twoFactorService: TwoFactorService,
+    private readonly walletsService: WalletsService,
+    @InjectRepository(PasswordResetAttempt)
+    private readonly passwordResetAttemptRepository: Repository<PasswordResetAttempt>,
   ) {}
 
   async login(
@@ -112,11 +126,7 @@ export class AuthService {
     verifyDto: VerifyLoginOtpDto,
     ipAddress?: string,
     userAgent?: string,
-  ): Promise<{
-    accessToken: string;
-    refreshToken: string;
-    expiresIn: number;
-  }> {
+  ): Promise<any> {
     const user = await this.usersService.findByEmail(verifyDto.email);
     if (!user || !user.isVerified) {
       // Log failed OTP verification
@@ -135,33 +145,112 @@ export class AuthService {
     }
 
     await this.otpsService.validateOtp(user, verifyDto.otp, OtpType.LOGIN);
+    await this.usersService.updateByUserId(user.id, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
 
-    const payload: JwtPayload = {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-    };
+    if (user.isTwoFactorEnabled) {
+      const twoFactorToken = this.jwtService.sign(
+        {
+          sub: user.id,
+          email: user.email,
+          role: user.role,
+          authStage: 'partial_auth',
+        },
+        {
+          expiresIn: '5m',
+        },
+      );
 
-    const accessToken = this.jwtService.sign(payload);
-    const refreshToken = await this.refreshTokensService.createRefreshToken(
-      user.id,
-    );
-    const expiresIn = this.getAccessTokenExpirySeconds();
+      await this.auditLogsService.logAuthEvent(user.id, AuditAction.LOGIN, {
+        method: 'email',
+        status: '2fa_required',
+        ip: ipAddress,
+        device: userAgent,
+      });
 
-    // Log successful login with OTP verification
+      return {
+        requiresTwoFactor: true,
+        twoFactorToken,
+        accessToken: twoFactorToken,
+        expiresIn: 300,
+        message: 'Two-factor authentication code is required',
+      };
+    }
+
+    const tokens = await this.issueAuthTokens(user.id, user.email, user.role);
+
     await this.auditLogsService.logAuthEvent(user.id, AuditAction.LOGIN, {
       method: 'email',
       status: 'success',
       ip: ipAddress,
       device: userAgent,
       hasOtp: true,
+      hasTwoFactor: false,
     });
 
-    return {
-      accessToken,
-      refreshToken,
-      expiresIn,
-    };
+    return tokens;
+  }
+
+  async verifyTwoFactor(
+    verifyDto: VerifyTwoFactorDto,
+    ipAddress?: string,
+    userAgent?: string,
+  ): Promise<any> {
+    let decoded: JwtPayload & { authStage?: string };
+
+    try {
+      decoded = this.jwtService.verify(verifyDto.twoFactorToken);
+    } catch {
+      throw new UnauthorizedException('Invalid or expired two-factor token');
+    }
+
+    if (decoded.authStage !== 'partial_auth') {
+      throw new UnauthorizedException('Invalid two-factor token');
+    }
+
+    const user = await this.usersService.findById(decoded.sub);
+
+    if (!user || !user.isVerified || !user.isTwoFactorEnabled) {
+      throw new UnauthorizedException('Invalid two-factor verification state');
+    }
+
+    const isValid = await this.twoFactorService.verifyTotpCode(
+      user.id,
+      verifyDto.totpCode,
+    );
+
+    if (!isValid) {
+      await this.auditLogsService.logAuthEvent(
+        user.id,
+        AuditAction.FAILED_LOGIN,
+        {
+          reason: 'Invalid TOTP code',
+          ip: ipAddress,
+          device: userAgent,
+        },
+      );
+      throw new UnauthorizedException('Invalid two-factor code');
+    }
+
+    await this.usersService.updateByUserId(user.id, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
+
+    const tokens = await this.issueAuthTokens(user.id, user.email, user.role);
+
+    await this.auditLogsService.logAuthEvent(user.id, AuditAction.LOGIN, {
+      method: 'email+totp',
+      status: 'success',
+      ip: ipAddress,
+      device: userAgent,
+      hasOtp: true,
+      hasTwoFactor: true,
+    });
+
+    return tokens;
   }
 
   async forgotPassword(
@@ -177,6 +266,8 @@ export class AuthService {
       await this.simulateProcessingDelay();
       return { message: genericMessage };
     }
+
+    await this.checkPasswordResetRateLimit(forgotDto.email, ipAddress);
 
     const otp = await this.otpsService.generateOtp(
       user,
@@ -217,6 +308,10 @@ export class AuthService {
       resetDto.otp,
       OtpType.PASSWORD_RESET,
     );
+    await this.usersService.updateByUserId(user.id, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
     await this.usersService.updatePassword(user.id, resetDto.newPassword);
     await this.refreshTokensService.revokeAllUserTokens(user.id);
     await this.otpsService.invalidateAllUserOtps(user.id);
@@ -267,6 +362,7 @@ export class AuthService {
 
   async signup(signupDto: SignupDto): Promise<{ message: string }> {
     const normalizedEmail = signupDto.email.toLowerCase().trim();
+    const normalizedReferralCode = signupDto.referralCode?.toUpperCase().trim();
     const genericMessage =
       'this email is available, a verification code has been sent.';
 
@@ -294,6 +390,19 @@ export class AuthService {
       }
     }
 
+    let referredBy: string | null = null;
+    if (normalizedReferralCode) {
+      const referrer = await this.usersService.findByReferralCode(
+        normalizedReferralCode,
+      );
+      if (!referrer) {
+        throw new BadRequestException('Invalid referral code');
+      }
+      referredBy = referrer.id;
+    }
+
+    const generatedReferralCode = await this.generateUniqueReferralCode();
+
     // Generate Stellar wallet using blockchain module
     const wallet = await this.stellarService.generateWallet();
 
@@ -309,7 +418,19 @@ export class AuthService {
       phone: signupDto.phone,
       walletPublicKey: wallet.publicKey,
       walletSecretKeyEncrypted: encryptedSecretKey,
+      referralCode: generatedReferralCode,
+      referredBy,
     });
+
+    await this.walletsService.seedPrimaryWalletFromUserCredentials(
+      user.id,
+      wallet.publicKey,
+      encryptedSecretKey,
+    );
+
+    if (referredBy) {
+      await this.referralsService.createPendingReferral(referredBy, user.id);
+    }
 
     // Generate and send OTP
     const fullUser = await this.usersService.findById(user.id);
@@ -342,6 +463,10 @@ export class AuthService {
 
     // Validate OTP
     await this.otpsService.validateOtp(user, verifyDto.otp, OtpType.SIGNUP);
+    await this.usersService.updateByUserId(user.id, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
 
     // Mark user as verified
     await this.usersService.verifyUser(user.id);
@@ -368,6 +493,7 @@ export class AuthService {
         email: user.email,
         firstName: user.firstName,
         lastName: user.lastName,
+        name: `${user.firstName ?? ''} ${user.lastName ?? ''}`.trim(),
         phone: user.phone,
         isVerified: true,
         role: user.role,
@@ -455,8 +581,102 @@ export class AuthService {
     }
   }
 
+  private async generateUniqueReferralCode(): Promise<string> {
+    const characters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const codeLength = 8;
+    const maxAttempts = 20;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let code = '';
+      for (let i = 0; i < codeLength; i++) {
+        code += characters[Math.floor(Math.random() * characters.length)];
+      }
+
+      const existing = await this.usersService.findByReferralCode(code);
+      if (!existing) {
+        return code;
+      }
+    }
+
+    throw new BadRequestException(
+      'Unable to generate referral code. Please try again.',
+    );
+  }
+
+  private async checkPasswordResetRateLimit(
+    email: string,
+    ipAddress?: string,
+  ): Promise<void> {
+    const windowStart = new Date();
+    windowStart.setHours(windowStart.getHours() - 1);
+
+    const recentAttempts = await this.passwordResetAttemptRepository.count({
+      where: {
+        email: email.toLowerCase().trim(),
+        createdAt: MoreThan(windowStart),
+      },
+    });
+
+    if (recentAttempts >= 3) {
+      throw new ThrottlerException(
+        'Too many password reset attempts. Please try again in 1 hour.',
+      );
+    }
+
+    await this.passwordResetAttemptRepository.save({
+      email: email.toLowerCase().trim(),
+      ipAddress: ipAddress || null,
+    });
+  }
+
   private async simulateProcessingDelay(): Promise<void> {
     const delay = 50 + Math.random() * 100;
     await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  async issueFullAccessToken(
+    userId: string,
+  ): Promise<ReturnType<AuthService['issueAuthTokens']>> {
+    const user = await this.usersService.findById(userId);
+    if (!user || !user.isVerified) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+    return this.issueAuthTokens(user.id, user.email, user.role);
+  }
+
+  getUserIdFromPartialAuth(token: string): string {
+    let decoded: JwtPayload & { authStage?: string };
+
+    try {
+      decoded = this.jwtService.verify(token);
+    } catch {
+      throw new UnauthorizedException('Invalid or expired two-factor token');
+    }
+
+    if (decoded.authStage !== 'partial_auth') {
+      throw new UnauthorizedException('Invalid two-factor token');
+    }
+
+    return decoded.sub;
+  }
+
+  private async issueAuthTokens(userId: string, email: string, role: string): Promise<VerifyLoginOtpResponseDto> {
+    const user = await this.usersService.findById(userId);
+    const payload = { sub: userId, email, role };
+    const authUser: AuthUserResponseDto = {
+      id: userId,
+      email,
+      firstName: user?.firstName ?? null,
+      lastName: user?.lastName ?? null,
+      name: `${user?.firstName ?? ''} ${user?.lastName ?? ''}`.trim(),
+      role: role as any,
+      walletPublicKey: user?.walletPublicKey ?? null,
+    };
+    return {
+      accessToken: this.jwtService.sign(payload),
+      refreshToken: await this.refreshTokensService.createRefreshToken(userId),
+      expiresIn: this.getAccessTokenExpirySeconds(),
+      user: authUser,
+    };
   }
 }

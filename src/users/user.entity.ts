@@ -9,12 +9,26 @@ import {
 } from 'typeorm';
 import { Exclude } from 'class-transformer';
 import { Notification } from '../notifications/entities/notification.entity';
-import { KycRecord } from 'src/kyc/entities/kyc.entity';
+import { KycRecord } from '../kyc/entities/kyc.entity';
 
 export enum UserRole {
   USER = 'USER',
   ADMIN = 'ADMIN',
-  TUTOR = 'TUTOR',
+  SUPER_ADMIN = 'SUPER_ADMIN',
+}
+
+export enum UserPlan {
+  FREE = 'FREE',
+  BASIC = 'BASIC',
+  PREMIUM = 'PREMIUM',
+  ENTERPRISE = 'ENTERPRISE',
+}
+
+export enum UserKycTier {
+  UNVERIFIED = 'UNVERIFIED',
+  BASIC = 'BASIC',
+  ENHANCED = 'ENHANCED',
+  FULL = 'FULL',
 }
 
 @Entity('users')
@@ -36,8 +50,8 @@ export class User {
   @Exclude({ toPlainOnly: true })
   password: string;
 
-@OneToMany(() => KycRecord, (kyc) => kyc.user)
-kycRecords: KycRecord[];
+  @OneToMany(() => KycRecord, (kyc) => kyc.user)
+  kycRecords: KycRecord[];
 
   @Column({ type: 'varchar', length: 20, nullable: true, unique: true })
   @Index()
@@ -51,11 +65,48 @@ kycRecords: KycRecord[];
   @Exclude({ toPlainOnly: true })
   walletSecretKeyEncrypted: string;
 
+  @Column({ type: 'text', nullable: true })
+  @Exclude({ toPlainOnly: true })
+  twoFactorSecret: string | null;
+
   @Column({ type: 'jsonb', nullable: true, default: {} })
   balances: Record<string, number>;
 
+  @Column({ type: 'jsonb', nullable: true, default: [] })
+  fcmTokens: string[];
+
+  @Column({ type: 'varchar', length: 8, unique: true })
+  @Index()
+  referralCode: string;
+
+  @Column({ type: 'uuid', nullable: true })
+  @Index()
+  referredBy: string | null;
+
   @Column({ type: 'boolean', default: false })
   isVerified: boolean;
+
+  @Column({
+    type: 'enum',
+    enum: UserKycTier,
+    default: UserKycTier.UNVERIFIED,
+  })
+  kycTier: UserKycTier;
+
+  @Column({ type: 'boolean', default: false })
+  isSuspended: boolean;
+
+  @Column({ type: 'boolean', default: false })
+  isTwoFactorEnabled: boolean;
+
+  @Column({ type: 'int', default: 0 })
+  failedLoginAttempts: number;
+
+  @Column({ type: 'boolean', default: false })
+  isDeleted: boolean;
+
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  lockedUntil: Date | null;
 
   @Column({
     type: 'enum',
@@ -63,6 +114,16 @@ kycRecords: KycRecord[];
     default: UserRole.USER,
   })
   role: UserRole;
+
+  @Column({
+    type: 'enum',
+    enum: UserPlan,
+    default: UserPlan.FREE,
+  })
+  plan: UserPlan;
+
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  balanceLastSyncedAt: Date | null;
 
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Repository } from 'typeorm';
+import * as os from 'os';
 import {
   Transaction,
   TransactionStatus,
@@ -10,16 +11,27 @@ import { TransactionsService } from '../transactions/services/transaction.servic
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
+import { CurrencyPairService } from '../currencies/services/currency-pair.service';
+import { LedgerVerificationService } from '../ledger/services/ledger-verification.service';
 import {
   NotificationType,
   NotificationStatus,
   Notification,
 } from '../notifications/entities/notification.entity';
 import { InjectRepository } from '@nestjs/typeorm';
+import { RateAlertsService } from '../rate-alerts/rate-alerts.service';
+import { WebhookService } from '../webhooks/services/webhook.service';
+import { ProposalService } from '../dao/services/proposal.service';
+import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { IdempotencyRecord } from '../common/entities/idempotency-record.entity';
+import { DataRequest } from '../users/entities/data-request.entity';
+import { DataSource } from 'typeorm';
 
 @Injectable()
 export class ScheduledJobsService {
   private readonly logger = new Logger(ScheduledJobsService.name);
+  private readonly LOCK_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+  private readonly instanceId: string;
   private processingTransactionIds = new Set<string>();
 
   constructor(
@@ -27,11 +39,64 @@ export class ScheduledJobsService {
     private readonly transactionRepository: Repository<Transaction>,
     @InjectRepository(Notification)
     private readonly notificationRepository: Repository<Notification>,
+    @InjectRepository(DataRequest)
+    private readonly dataRequestRepository: Repository<DataRequest>,
+    @InjectRepository(IdempotencyRecord)
+    private readonly idempotencyRepository: Repository<IdempotencyRecord>,
     private readonly transactionsService: TransactionsService,
     private readonly stellarService: StellarService,
     private readonly notificationsService: NotificationsService,
     private readonly usersService: UsersService,
-  ) {}
+    private readonly rateAlertsService: RateAlertsService,
+    private readonly webhookService: WebhookService,
+    private readonly dataSource: DataSource,
+    private readonly currencyPairService: CurrencyPairService,
+    private readonly proposalService: ProposalService,
+    private readonly auditLogsService: AuditLogsService,
+    private readonly ledgerVerificationService: LedgerVerificationService,
+  ) {
+    // Truncate hostname to 255 characters to match DB column constraint
+    this.instanceId = os.hostname().substring(0, 255);
+  }
+
+  /**
+   * Auto-resume suspended currency pairs every minute
+   */
+  @Cron(CronExpression.EVERY_MINUTE)
+  async autoResumePairs(): Promise<void> {
+    try {
+      const resumedCount = await this.currencyPairService.autoResumePairs();
+      if (resumedCount > 0) {
+        this.logger.log(
+          `[Scheduled Job] Auto-resumed ${resumedCount} currency pairs`,
+        );
+      }
+    } catch (error) {
+      this.logger.error('[Scheduled Job] Auto-resume pairs failed:', error);
+    }
+  }
+
+  /**
+   * Sync wallet balance snapshots every 10 minutes
+   * Updates the cached balance snapshot from live Stellar data
+   */
+  @Cron('0 */10 * * * *')
+  async syncWalletBalances(): Promise<void> {
+    this.logger.log('[Scheduled Job] Starting wallet balance snapshot sync');
+
+    try {
+      const result = await this.usersService.syncWalletBalanceSnapshots();
+      this.logger.log(
+        `[Scheduled Job] Wallet balance sync completed: ${result.updated} synced, ${result.failed} failed out of ${result.processed} processed`,
+      );
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `[Scheduled Job] Wallet balance sync failed: ${errorMessage}`,
+      );
+    }
+  }
 
   /**
    * Reconcile pending transactions every 2 minutes
@@ -44,8 +109,8 @@ export class ScheduledJobsService {
     );
 
     try {
-      // Fetch all pending transactions
-      const pendingTransactions = await this.getPendingTransactions();
+      // Atomically claim pending transactions for this instance
+      const pendingTransactions = await this.claimPendingTransactions();
 
       if (pendingTransactions.length === 0) {
         this.logger.log('[Scheduled Job] No pending transactions to reconcile');
@@ -53,21 +118,12 @@ export class ScheduledJobsService {
       }
 
       this.logger.log(
-        `[Scheduled Job] Found ${pendingTransactions.length} pending transactions`,
+        `[Scheduled Job] Claimed ${pendingTransactions.length} pending transactions`,
       );
 
-      // Process each transaction sequentially to avoid race conditions
+      // Process each transaction sequentially
       for (const transaction of pendingTransactions) {
-        // Skip if already being processed
-        if (this.processingTransactionIds.has(transaction.id)) {
-          this.logger.debug(
-            `[Scheduled Job] Skipping transaction ${transaction.id} - already being processed`,
-          );
-          continue;
-        }
-
         try {
-          this.processingTransactionIds.add(transaction.id);
           await this.reconcileTransaction(transaction);
         } catch (error) {
           this.logger.error(
@@ -75,7 +131,8 @@ export class ScheduledJobsService {
             error,
           );
         } finally {
-          this.processingTransactionIds.delete(transaction.id);
+          // Clear the lock after processing (success or failure)
+          await this.clearTransactionLock(transaction.id);
         }
       }
 
@@ -123,12 +180,13 @@ export class ScheduledJobsService {
       );
 
       for (const transaction of recentFailedTxs) {
-        if (this.processingTransactionIds.has(transaction.id)) {
+        // Try to claim the transaction for retry
+        const claimed = await this.claimTransactionForRetry(transaction.id);
+        if (!claimed) {
           continue;
         }
 
         try {
-          this.processingTransactionIds.add(transaction.id);
           await this.retryTransaction(transaction);
         } catch (error) {
           this.logger.error(
@@ -136,7 +194,8 @@ export class ScheduledJobsService {
             error,
           );
         } finally {
-          this.processingTransactionIds.delete(transaction.id);
+          // Clear the lock after processing (success or failure)
+          await this.clearTransactionLock(transaction.id);
         }
       }
 
@@ -146,6 +205,58 @@ export class ScheduledJobsService {
         '[Scheduled Job] Fatal error in failed transaction retry:',
         error,
       );
+    }
+  }
+
+  /**
+   * Check user-configured exchange rate alerts every 5 minutes.
+   */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async checkRateAlerts(): Promise<void> {
+    this.logger.log('[Scheduled Job] Starting rate alert evaluation');
+
+    try {
+      const result = await this.rateAlertsService.checkAndTriggerAlerts();
+      this.logger.log(
+        `[Scheduled Job] Rate alerts checked=${result.checked}, triggered=${result.triggered}, reactivated=${result.reactivated}`,
+      );
+
+      // Dispatch webhooks for triggered alerts if needed
+      // result.triggeredAlerts.forEach(alert => {
+      //   this.webhookService.dispatch('rate_alert.triggered', alert, alert.userId);
+      // });
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Fatal error while checking rate alerts:',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Verify the double-entry ledger every 6 hours and notify admins on mismatch.
+   */
+  @Cron('0 0 */6 * * *')
+  async verifyLedgerIntegrity(): Promise<void> {
+    this.logger.log('[Scheduled Job] Starting ledger verification');
+
+    try {
+      const result = await this.ledgerVerificationService.verify();
+
+      if (result.status === 'BALANCED') {
+        this.logger.log(
+          '[Scheduled Job] Ledger verification completed: balanced',
+        );
+        return;
+      }
+
+      this.logger.warn(
+        `[Scheduled Job] Ledger discrepancy detected: ${result.discrepancies
+          .map((item) => `${item.currency}=${item.amountDelta}`)
+          .join(', ')}`,
+      );
+    } catch (error) {
+      this.logger.error('[Scheduled Job] Ledger verification failed:', error);
     }
   }
 
@@ -207,6 +318,60 @@ export class ScheduledJobsService {
         '[Scheduled Job] Fatal error in notification cleanup:',
         error,
       );
+    }
+  }
+
+  /**
+   * Sync wallet balances from Stellar into User.balances snapshot every 5 minutes
+   */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async syncWalletBalancesSnapshot(): Promise<void> {
+    this.logger.log('[Scheduled Job] Starting wallet balances snapshot sync');
+
+    try {
+      const result = await this.usersService.syncWalletBalanceSnapshots();
+      this.logger.log(
+        `[Scheduled Job] Wallet snapshot sync completed (${result.updated}/${result.processed} users updated)`,
+      );
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Fatal error in wallet balances snapshot sync:',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Process scheduled audit log exports every day at 1 AM
+   */
+  @Cron('0 1 * * *')
+  async processScheduledAuditExports(): Promise<void> {
+    this.logger.log(
+      '[Scheduled Job] Starting scheduled audit log exports processing',
+    );
+
+    try {
+      const result = await this.auditLogsService.processScheduledExports();
+      this.logger.log(
+        `[Scheduled Job] Scheduled audit exports processed: ${result.processed} succeeded, ${result.failed} failed`,
+      );
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Fatal error in scheduled audit exports:',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Process failed webhook deliveries every minute
+   */
+  @Cron(CronExpression.EVERY_MINUTE)
+  async processWebhookRetries(): Promise<void> {
+    try {
+      await this.webhookService.processRetries();
+    } catch (error) {
+      this.logger.error('[Scheduled Job] Webhook retry process failed:', error);
     }
   }
 
@@ -295,9 +460,14 @@ export class ScheduledJobsService {
           ? `Your deposit of ${transaction.amount} ${transaction.currency} has been confirmed`
           : `Your withdrawal of ${transaction.amount} ${transaction.currency} has been confirmed`;
 
+      const notificationType =
+        transaction.type === TransactionType.DEPOSIT
+          ? NotificationType.DEPOSIT_CONFIRMED
+          : NotificationType.WITHDRAWAL_PROCESSED;
+
       await this.notificationsService.create({
         userId: transaction.userId,
-        type: NotificationType.TRANSACTION,
+        type: notificationType,
         title: `${transaction.type} Confirmed`,
         message: notificationMessage,
         relatedId: transaction.id,
@@ -319,6 +489,11 @@ export class ScheduledJobsService {
         error,
       );
     }
+
+    // Dispatch Webhook
+    this.webhookService
+      .dispatch('transaction.completed', transaction, transaction.userId)
+      .catch((e) => this.logger.error(`Webhook dispatch failed: ${e.message}`));
   }
 
   /**
@@ -366,7 +541,7 @@ export class ScheduledJobsService {
 
       await this.notificationsService.create({
         userId: transaction.userId,
-        type: NotificationType.TRANSACTION,
+        type: NotificationType.TRANSACTION_FAILED,
         title: `${transaction.type} Failed`,
         message: notificationMessage,
         relatedId: transaction.id,
@@ -388,6 +563,11 @@ export class ScheduledJobsService {
         error,
       );
     }
+
+    // Dispatch Webhook
+    this.webhookService
+      .dispatch('transaction.failed', transaction, transaction.userId)
+      .catch((e) => this.logger.error(`Webhook dispatch failed: ${e.message}`));
   }
 
   /**
@@ -397,6 +577,13 @@ export class ScheduledJobsService {
     this.logger.log(
       `[Retry] Attempting to re-verify failed transaction ${transaction.id}`,
     );
+
+    if (!transaction.txHash) {
+      this.logger.warn(
+        `[Retry] Cannot retry transaction ${transaction.id} because it has no hash`,
+      );
+      return;
+    }
 
     try {
       const verificationResult = await this.stellarService.verifyTransaction(
@@ -423,14 +610,87 @@ export class ScheduledJobsService {
   }
 
   /**
-   * Get all pending transactions
+   * Atomically claim pending transactions for processing by this instance.
+   * Uses DB-level UPDATE with WHERE clause to prevent race conditions.
+   * Only claims transactions that are:
+   * - Status is PENDING
+   * - Not currently locked (processingLockedAt IS NULL)
+   * - Or lock has expired (processingLockedAt < expiry timestamp)
    */
-  private async getPendingTransactions(): Promise<Transaction[]> {
+  private async claimPendingTransactions(): Promise<Transaction[]> {
+    const expiryTimestamp = new Date(Date.now() - this.LOCK_EXPIRY_MS);
+
+    // Atomic UPDATE to claim transactions
+    const updateResult = await this.transactionRepository
+      .createQueryBuilder()
+      .update(Transaction)
+      .set({
+        processingLockedAt: new Date(),
+        processingLockedBy: this.instanceId,
+      })
+      .where(
+        'status = :status AND ("processingLockedAt" IS NULL OR "processingLockedAt" < :expiry)',
+        {
+          status: TransactionStatus.PENDING,
+          expiry: expiryTimestamp,
+        },
+      )
+      .execute();
+
+    const claimedCount = updateResult.affected ?? 0;
+
+    if (claimedCount === 0) {
+      return [];
+    }
+
+    // Fetch only transactions claimed by this instance
     return this.transactionRepository.find({
-      where: { status: TransactionStatus.PENDING },
+      where: {
+        status: TransactionStatus.PENDING,
+        processingLockedBy: this.instanceId,
+      },
       relations: ['user'],
       order: { createdAt: 'ASC' },
     });
+  }
+
+  /**
+   * Clear the processing lock for a transaction after processing.
+   */
+  private async clearTransactionLock(transactionId: string): Promise<void> {
+    await this.transactionRepository.update(transactionId, {
+      processingLockedAt: null,
+      processingLockedBy: null,
+    });
+  }
+
+  /**
+   * Atomically claim a single transaction for retry by this instance.
+   * Returns true if the transaction was successfully claimed.
+   */
+  private async claimTransactionForRetry(
+    transactionId: string,
+  ): Promise<boolean> {
+    const expiryTimestamp = new Date(Date.now() - this.LOCK_EXPIRY_MS);
+
+    const updateResult = await this.transactionRepository
+      .createQueryBuilder()
+      .update(Transaction)
+      .set({
+        processingLockedAt: new Date(),
+        processingLockedBy: this.instanceId,
+      })
+      .where(
+        'id = :id AND status = :status AND ("processingLockedAt" IS NULL OR "processingLockedAt" < :expiry)',
+        {
+          id: transactionId,
+          status: TransactionStatus.FAILED,
+          expiry: expiryTimestamp,
+        },
+      )
+      .execute();
+
+    return (updateResult.affected ?? 0) > 0;
   }
 
   /**
@@ -472,5 +732,97 @@ export class ScheduledJobsService {
     this.logger.debug(
       `[Balance Update] Balance updated for user ${userId}: ${currentBalance} -> ${newBalance} ${currency}`,
     );
+  }
+
+  /**
+   * Finalize expired DAO governance proposals every 5 minutes
+   * Checks ACTIVE proposals past votingEndAt, calculates results, and submits on-chain if passing
+   */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async finalizeExpiredProposals(): Promise<void> {
+    try {
+      await this.proposalService.finalizeExpiredProposals();
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Failed to finalize expired proposals:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /**
+   * Clean up expired idempotency records every day at 3 AM.
+   * Deletes records where expiresAt < NOW().
+   */
+  @Cron('0 3 * * *')
+  async cleanupExpiredIdempotencyRecords(): Promise<void> {
+    this.logger.log(
+      '[Scheduled Job] Starting expired idempotency records cleanup',
+    );
+
+    try {
+      const result = await this.idempotencyRepository
+        .createQueryBuilder()
+        .delete()
+        .from(IdempotencyRecord)
+        .where('expiresAt < NOW()')
+        .execute();
+
+      const deletedCount = result.affected ?? 0;
+      this.logger.log(
+        `[Scheduled Job] Idempotency records cleanup completed — ${deletedCount} expired records removed`,
+      );
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Fatal error in idempotency records cleanup:',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Perform hard delete of user data 30 days after account deletion request
+   * (GDPR Article 17 - right to erasure hard delete)
+   */
+  @Cron(CronExpression.EVERY_DAY_AT_2AM)
+  async hardDeleteExpiredAccounts(): Promise<void> {
+    this.logger.log(
+      '[Scheduled Job] Starting hard delete of expired anonymized accounts',
+    );
+
+    try {
+      const result = await this.dataSource.manager.query(`
+        DELETE FROM "refresh_token" WHERE "userId" IN (
+          SELECT u.id FROM users u
+          JOIN data_requests dr ON dr."userId" = u.id
+          WHERE u."isDeleted" = true
+          AND dr.type = 'DELETION'
+          AND dr.status = 'COMPLETE'
+          AND dr."completedAt" < NOW() - INTERVAL '30 days'
+        );
+      `);
+
+      const deletedUsers = await this.dataSource.manager
+        .createQueryBuilder()
+        .delete()
+        .from('users')
+        .where('"isDeleted" = true')
+        .andWhere(
+          'id IN (SELECT "userId" FROM data_requests WHERE type = \'DELETION\' AND status = \'COMPLETE\' AND "completedAt" < :cutoff)',
+          {
+            cutoff: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+          },
+        )
+        .execute();
+
+      this.logger.log(
+        `[Scheduled Job] Hard delete completed — ${deletedUsers.affected} users permanently removed`,
+      );
+    } catch (error) {
+      this.logger.error(
+        '[Scheduled Job] Fatal error in hard delete of expired accounts:',
+        error,
+      );
+    }
   }
 }

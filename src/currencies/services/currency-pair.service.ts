@@ -70,30 +70,40 @@ export class CurrencyPairService {
   }
 
   async create(data: CreateCurrencyPairDto): Promise<CurrencyPair> {
-    this.assertPairPayload(data);
-
-    const pair = this.currencyPairRepository.create({
+    const normalized = {
       ...data,
       fromCurrencyCode: data.fromCurrencyCode.toUpperCase(),
       toCurrencyCode: data.toCurrencyCode.toUpperCase(),
-    });
+    };
+    this.assertPairPayload(normalized);
+
+    const existing = await this.findByCodes(normalized.fromCurrencyCode, normalized.toCurrencyCode);
+    if (existing) {
+      throw new BadRequestException(
+        `Currency pair ${normalized.fromCurrencyCode}/${normalized.toCurrencyCode} already exists`,
+      );
+    }
+
+    const pair = this.currencyPairRepository.create(normalized);
     return this.currencyPairRepository.save(pair);
   }
 
   async update(id: string, data: UpdateCurrencyPairDto): Promise<CurrencyPair> {
-    this.assertPairPayload(data);
-
     const pair = await this.currencyPairRepository.findOne({ where: { id } });
     if (!pair) throw new NotFoundException('Currency pair not found');
 
+    const merged = {
+      ...pair,
+      ...data,
+      fromCurrencyCode: (data.fromCurrencyCode ?? pair.fromCurrencyCode).toUpperCase(),
+      toCurrencyCode: (data.toCurrencyCode ?? pair.toCurrencyCode).toUpperCase(),
+    };
+    this.assertPairPayload(merged);
+
     Object.assign(pair, {
       ...data,
-      ...(data.fromCurrencyCode
-        ? { fromCurrencyCode: data.fromCurrencyCode.toUpperCase() }
-        : {}),
-      ...(data.toCurrencyCode
-        ? { toCurrencyCode: data.toCurrencyCode.toUpperCase() }
-        : {}),
+      fromCurrencyCode: merged.fromCurrencyCode,
+      toCurrencyCode: merged.toCurrencyCode,
     });
     return this.currencyPairRepository.save(pair);
   }
@@ -214,7 +224,7 @@ export class CurrencyPairService {
 
     for (const key of ['fromCurrencyCode', 'toCurrencyCode'] as const) {
       const code = data[key];
-      if (code !== undefined && !CURRENCY_CODE_PATTERN.test(code)) {
+      if (code !== undefined && !CURRENCY_CODE_PATTERN.test(String(code).toUpperCase())) {
         throw new BadRequestException(`${key} must be a 2-10 character code`);
       }
     }

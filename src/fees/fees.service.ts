@@ -160,7 +160,7 @@ export class FeesService {
     });
 
     if (existing) {
-      throw new BadRequestException(
+      throw new ConflictException(
         `An active fee config already exists for ${dto.transactionType} / ${dto.currency}. ` +
           'Deactivate or update the existing rule first.',
       );
@@ -215,10 +215,12 @@ export class FeesService {
     const resolvedCurrency =
       dto.currency !== undefined ? dto.currency.toUpperCase() : config.currency;
     const resolvedIsActive = dto.isActive ?? config.isActive;
+    const clearMinFee = dto.minFee === null;
+    const clearMaxFee = dto.maxFee === null;
     const resolvedMinFee =
-      dto.minFee !== undefined ? dto.minFee : config.minFee;
+      dto.minFee !== undefined && dto.minFee !== null ? dto.minFee : clearMinFee ? null : config.minFee;
     const resolvedMaxFee =
-      dto.maxFee !== undefined ? dto.maxFee : config.maxFee;
+      dto.maxFee !== undefined && dto.maxFee !== null ? dto.maxFee : clearMaxFee ? null : config.maxFee;
 
     if (resolvedFeeType === FeeType.FLAT) {
       if (resolvedMinFee != null || resolvedMaxFee != null) {
@@ -256,15 +258,19 @@ export class FeesService {
     config.currency = resolvedCurrency;
     if (dto.feeType !== undefined) {
       config.feeType = dto.feeType;
+      if (dto.feeType === FeeType.FLAT) {
+        if (dto.minFee === undefined) (config as any).minFee = null;
+        if (dto.maxFee === undefined) (config as any).maxFee = null;
+      }
     }
     if (dto.feeValue !== undefined) {
       config.feeValue = dto.feeValue.toString();
     }
     if (dto.minFee !== undefined) {
-      config.minFee = dto.minFee.toString();
+      config.minFee = dto.minFee === null ? null : (dto.minFee as number).toString();
     }
     if (dto.maxFee !== undefined) {
-      config.maxFee = dto.maxFee.toString();
+      config.maxFee = dto.maxFee === null ? null : (dto.maxFee as number).toString();
     }
     if (dto.isActive !== undefined) {
       config.isActive = dto.isActive;

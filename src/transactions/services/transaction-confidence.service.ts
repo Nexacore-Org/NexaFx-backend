@@ -10,6 +10,7 @@ import { StellarService } from '../../modules/stellar/stellar.service';
 import { RedisService } from '../../modules/redis/redis.service';
 import { WalletsService } from '../../wallets/wallets.service';
 import { UsersService } from '../../users/users.service';
+import { BalanceService } from '../../balances/balance.service';
 
 export enum ConfidenceLabel {
   HIGH = 'HIGH',
@@ -65,6 +66,7 @@ export class TransactionConfidenceService {
     private readonly redisService: RedisService,
     private readonly walletsService: WalletsService,
     private readonly usersService: UsersService,
+    private readonly balanceService: BalanceService,
   ) {}
 
   async score(transaction: Partial<Transaction>): Promise<ConfidenceResult> {
@@ -86,12 +88,18 @@ export class TransactionConfidenceService {
     factors.push(networkImpact);
     baseScore += networkImpact.impact;
 
-    if (transaction.amount) {
+    if (transaction.amount && transaction.type !== TransactionType.DEPOSIT) {
       const balanceImpact = await this.scoreWalletBalance(
         transaction as Transaction,
       );
       factors.push(balanceImpact);
       baseScore += balanceImpact.impact;
+    } else if (transaction.type === TransactionType.DEPOSIT) {
+      factors.push({
+        name: 'wallet_balance',
+        impact: 0,
+        description: 'Deposit does not depend on sender wallet balance',
+      });
     }
 
     const historicalImpact = await this.scoreHistoricalCompletion(
@@ -256,26 +264,24 @@ export class TransactionConfidenceService {
     let description = 'Sufficient wallet balance';
 
     try {
-      const wallets = await this.walletsService.findAllByUser(
+      // Custodial balances are tracked in users.balances, not Wallet.balance.
+      const balance = await this.balanceService.getBalance(
         transaction.userId,
+        transaction.currency,
       );
-      const wallet = wallets.find((w) => w.currency === transaction.currency);
+      const walletBalance = parseFloat(balance);
+      const txAmount = parseFloat(transaction.amount);
 
-      if (wallet) {
-        const walletBalance = parseFloat(wallet.balance);
-        const txAmount = parseFloat(transaction.amount);
-
-        if (walletBalance < txAmount) {
-          impact = -20;
-          description = 'Insufficient wallet balance — transaction may fail';
-        } else if (walletBalance < txAmount * 1.1) {
-          impact = -5;
-          description =
-            'Wallet balance close to transaction amount — buffer is low';
-        } else {
-          impact = 5;
-          description = 'Sufficient wallet balance for this transaction';
-        }
+      if (walletBalance < txAmount) {
+        impact = -20;
+        description = 'Insufficient wallet balance — transaction may fail';
+      } else if (walletBalance < txAmount * 1.1) {
+        impact = -5;
+        description =
+          'Wallet balance close to transaction amount — buffer is low';
+      } else {
+        impact = 5;
+        description = 'Sufficient wallet balance for this transaction';
       }
     } catch {
       this.logger.warn('Could not check wallet balance for confidence score');
@@ -397,7 +403,7 @@ export class TransactionConfidenceService {
     score: number,
     network: StellarNetworkStatus,
   ): number {
-    const baseTime = HORIZON_LEDGER_CLOSE_MS.TESTNET / 1000;
+    const baseTime = Math.max(1, Math.round((network.ledgerCloseTimeMs || HORIZON_LEDGER_CLOSE_MS.TESTNET) / 1000));
 
     if (score >= 80) {
       return Math.round(baseTime * 2);

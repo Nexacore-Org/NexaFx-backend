@@ -387,17 +387,7 @@ export class ScheduledJobsService {
     }
   }
 
-  /**
-   * Process failed webhook deliveries every minute
-   */
-  @Cron(CronExpression.EVERY_MINUTE)
-  async processWebhookRetries(): Promise<void> {
-    try {
-      await this.webhookService.processRetries();
-    } catch (error) {
-      this.logger.error('[Scheduled Job] Webhook retry process failed:', error);
-    }
-  }
+  // Webhook delivery retries are handled by BullMQ job attempts/backoff.
 
   /**
    * Helper method to reconcile a single transaction

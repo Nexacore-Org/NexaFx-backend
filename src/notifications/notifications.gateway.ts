@@ -8,6 +8,8 @@ import { Logger } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
 import { JwtService } from '@nestjs/jwt';
 
+export const NOTIFICATION_EVENT = 'notification';
+
 /**
  * WebSocket gateway for real‑time notification delivery.
  * Namespace: /notifications

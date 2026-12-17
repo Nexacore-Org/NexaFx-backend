@@ -21,6 +21,7 @@ import { createAdminQueueAuthMiddleware } from './modules/queues/admin-queue-aut
 import { QueuesDashboardService } from './modules/queues/queues-dashboard.service';
 import { runWithRequestId } from './common/context/request-context';
 import { sanitizeRequestId } from './common/utils/request-id.util';
+import { LocalStorageSignatureMiddleware } from './modules/storage/local-storage-signature.middleware';
 
 export function configureApp(
   app: NestExpressApplication,
@@ -86,6 +87,17 @@ export function configureApp(
     ],
     exposedHeaders: ['X-Request-ID', 'X-Idempotency-Replayed'],
   });
+
+  if ((process.env.STORAGE_DRIVER || 'local') !== 's3') {
+    const localStorageSignature = new LocalStorageSignatureMiddleware();
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      try {
+        localStorageSignature.use(req, res, next);
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
 
   app.useStaticAssets(join(process.cwd(), 'uploads'), {
     prefix: '/uploads',

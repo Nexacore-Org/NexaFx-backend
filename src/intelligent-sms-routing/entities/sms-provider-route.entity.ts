@@ -12,8 +12,8 @@ export class SmsProviderRoute {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
+  @Index('IDX_sms_provider_routes_countryCode')
   @Column({ type: 'varchar', length: 10 })
-  @Index()
   countryCode: string; // e.g. "+234", "+1", "default"
 
   @Column({ type: 'varchar', length: 100 })

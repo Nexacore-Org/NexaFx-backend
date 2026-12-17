@@ -25,6 +25,7 @@ import { CreateAnalyticsTables1762000000000 } from '../1762000000000-CreateAnaly
 import { FixDaoAnalyticsPortfolioPersistence20261217000000 } from '../20261217000000-FixDaoAnalyticsPortfolioPersistence';
 import { BalanceSnapshot } from '../../analytics/entities/balance-snapshot.entity';
 import { ReportExportJob } from '../../analytics/entities/report-export-job.entity';
+import { CreateWebhookAndRoutingTables1769000000000 } from '../1769000000000-CreateWebhookAndRoutingTables';
 
 // ---------------------------------------------------------------------------
 // Helpers extracted from validate-migrations.ts (mirrored here for unit testing)
@@ -526,5 +527,80 @@ describe('AddMissingIndexes1715421500000', () => {
     expect(kycIndex).toBeDefined();
     expect(kycIndex?.table).toBe('kyc_records');
     expect(kycIndex?.columns).toBe('"userId"');
+  });
+});
+
+describe('CreateWebhookAndRoutingTables1769000000000', () => {
+  it('creates the webhook, push notification and sms routing tables', async () => {
+    const statements: string[] = [];
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return [];
+      }),
+    } as unknown as QueryRunner;
+
+    await new CreateWebhookAndRoutingTables1769000000000().up(runner);
+    const sql = statements.join('\n');
+
+    for (const table of [
+      'webhook_endpoints',
+      'webhook_deliveries',
+      'push_notifications',
+      'sms_provider_routes',
+    ]) {
+      expect(sql).toContain(`CREATE TABLE IF NOT EXISTS "${table}"`);
+    }
+
+    // webhook_endpoints columns required by the entity / issue
+    for (const column of [
+      '"previousSecret"',
+      '"previousSecretExpiresAt"',
+      '"preferredSchemaVersion"',
+      '"events" text[]',
+    ]) {
+      expect(sql).toContain(column);
+    }
+
+    // webhook_deliveries indexes
+    expect(sql).toContain('IDX_webhook_deliveries_endpointId');
+    expect(sql).toContain('IDX_webhook_deliveries_nextRetryAt');
+
+    // sms_provider_routes index
+    expect(sql).toContain('IDX_sms_provider_routes_countryCode');
+
+    // push_notifications composite index
+    expect(sql).toContain('IDX_push_notifications_status_createdAt');
+  });
+
+  it('drops the created tables and indexes on down()', async () => {
+    const statements: string[] = [];
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return [];
+      }),
+    } as unknown as QueryRunner;
+
+    await new CreateWebhookAndRoutingTables1769000000000().down(runner);
+    const sql = statements.join('\n');
+
+    for (const table of [
+      'webhook_endpoints',
+      'webhook_deliveries',
+      'push_notifications',
+      'sms_provider_routes',
+    ]) {
+      expect(sql).toContain(`DROP TABLE IF EXISTS "${table}"`);
+    }
+
+    for (const index of [
+      'IDX_webhook_deliveries_endpointId',
+      'IDX_webhook_deliveries_nextRetryAt',
+      'IDX_push_notifications_status_createdAt',
+      'IDX_sms_provider_routes_countryCode',
+    ]) {
+      expect(sql).toContain(`DROP INDEX IF EXISTS "${index}"`);
+    }
   });
 });

@@ -1,5 +1,4 @@
-import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
-import { LocalStorageSignatureMiddleware } from './local-storage-signature.middleware';
+import { Module } from '@nestjs/common';
 import { STORAGE_SERVICE_TOKEN } from './storage.service';
 import { LocalStorageService } from './local-storage.service';
 import { S3StorageService } from './s3-storage.service';
@@ -23,10 +22,4 @@ import { getStorageSigningSecret } from './storage-signing-secret';
   ],
   exports: [STORAGE_SERVICE_TOKEN],
 })
-export class StorageModule implements NestModule {
-  configure(consumer: MiddlewareConsumer) {
-    if ((process.env.STORAGE_DRIVER || 'local') !== 's3') {
-      consumer.apply(LocalStorageSignatureMiddleware).forRoutes('uploads/*');
-    }
-  }
-}
+export class StorageModule {}

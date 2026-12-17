@@ -10,7 +10,7 @@ import {
   Operation,
   Transaction,
   TransactionBuilder,
-} from 'stellar-sdk';
+} from '@stellar/stellar-sdk';
 import Decimal from 'decimal.js';
 import * as crypto from 'crypto';
 

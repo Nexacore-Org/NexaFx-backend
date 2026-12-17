@@ -22,7 +22,7 @@ import { FeesService } from '../../fees/fees.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { NotificationType } from '../../notifications/entities/notification.entity';
 import { FeeType } from '../../fees/entities/fee-config.entity';
-import { Asset, Operation } from 'stellar-sdk';
+import { Asset, Operation } from '@stellar/stellar-sdk';
 import { CurrencyPairService } from '../../currencies/services/currency-pair.service';
 import { WalletsService } from '../../wallets/wallets.service';
 import { EncryptionService } from '../../common/services/encryption.service';

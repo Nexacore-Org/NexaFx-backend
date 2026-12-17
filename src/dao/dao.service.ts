@@ -17,7 +17,7 @@ import {
   Address,
   Horizon,
   rpc,
-} from 'stellar-sdk';
+} from '@stellar/stellar-sdk';
 import {
   RewardDistribution,
   RewardDistributionStatus,

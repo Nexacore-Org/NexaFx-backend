@@ -8,6 +8,7 @@ import {
   UseGuards,
   HttpCode,
   NotFoundException,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -34,7 +35,7 @@ export class TransactionReversalController {
   @ApiOperation({ summary: 'Get reversal information for a transaction' })
   @ApiResponse({ status: 200, description: 'Reversal information returned' })
   @ApiResponse({ status: 404, description: 'Reversal not found' })
-  async getReversalInfo(@Param('id') transactionId: string) {
+  async getReversalInfo(@Param('id', new ParseUUIDPipe({ version: '4' })) transactionId: string) {
     const reversal =
       await this.reversalService.getReversalInfo(transactionId);
     if (!reversal) throw new NotFoundException('Reversal not found');
@@ -49,7 +50,7 @@ export class TransactionReversalController {
   @ApiResponse({ status: 409, description: 'Reversal already exists' })
   @ApiResponse({ status: 422, description: 'Transaction not reversible' })
   async previewReversal(
-    @Param('id') transactionId: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) transactionId: string,
     @Request() req: { user: { userId: string } },
   ) {
     return this.reversalService.previewReversal(transactionId, req.user.userId);
@@ -65,7 +66,7 @@ export class TransactionReversalController {
   @ApiResponse({ status: 409, description: 'Reversal not in pending state' })
   @ApiResponse({ status: 403, description: 'A different admin must confirm' })
   async confirmReversal(
-    @Param('id') transactionId: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) transactionId: string,
     @Request() req: { user: { userId: string } },
     @Body() dto: ConfirmReversalDto,
   ) {

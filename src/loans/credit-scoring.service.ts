@@ -1,8 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan } from 'typeorm';
+import { In, MoreThan, Not, Repository } from 'typeorm';
 import { User, UserKycTier } from '../users/user.entity';
-import { Transaction } from '../transactions/entities/transaction.entity';
+import { Transaction, TransactionStatus, TransactionType } from '../transactions/entities/transaction.entity';
 import {
   LoanApplication,
   LoanStatus,
@@ -44,7 +44,14 @@ export class CreditScoringService {
     // +20: transaction count > 20 in last 90 days
     const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
     const txCount = await this.transactionRepo.count({
-      where: { userId, createdAt: MoreThan(ninetyDaysAgo) },
+      where: {
+        userId,
+        createdAt: MoreThan(ninetyDaysAgo),
+        status: TransactionStatus.SUCCESS,
+        type: Not(
+          In([TransactionType.LOAN_DISBURSEMENT, TransactionType.LOAN_REPAYMENT]),
+        ),
+      },
     });
     if (txCount > 20) {
       score += 20;

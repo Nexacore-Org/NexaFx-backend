@@ -21,6 +21,10 @@ import { Proposal } from '../../dao/entities/proposal.entity';
 import { ProposalBalanceSnapshot } from '../../dao/entities/proposal-balance-snapshot.entity';
 import { RewardDistribution } from '../../dao/entities/reward-distribution.entity';
 import { Vote } from '../../dao/entities/vote.entity';
+import { CreateAnalyticsTables1762000000000 } from '../1762000000000-CreateAnalyticsTables';
+import { FixDaoAnalyticsPortfolioPersistence20261217000000 } from '../20261217000000-FixDaoAnalyticsPortfolioPersistence';
+import { BalanceSnapshot } from '../../analytics/entities/balance-snapshot.entity';
+import { ReportExportJob } from '../../analytics/entities/report-export-job.entity';
 
 // ---------------------------------------------------------------------------
 // Helpers extracted from validate-migrations.ts (mirrored here for unit testing)
@@ -399,7 +403,12 @@ describe('CreateDaoTables1762500000000', () => {
 
     await new CreateDaoTables1762500000000().up(runner);
     const migrationSql = statements.join('\n');
-    const entities = [Proposal, Vote, RewardDistribution, ProposalBalanceSnapshot];
+    const entities = [
+      Proposal,
+      Vote,
+      RewardDistribution,
+      ProposalBalanceSnapshot,
+    ];
     const metadata = getMetadataArgsStorage();
 
     for (const entity of entities) {
@@ -464,6 +473,38 @@ describe('CreateDaoTables1762500000000', () => {
         `DROP TABLE IF EXISTS "${table}"`,
       );
     }
+  });
+});
+
+describe('analytics entity schema migrations', () => {
+  it('creates columns matching both analytics entities', async () => {
+    const statements: string[] = [];
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return [];
+      }),
+    } as unknown as QueryRunner;
+
+    await new CreateAnalyticsTables1762000000000().up(runner);
+    await new FixDaoAnalyticsPortfolioPersistence20261217000000().up(runner);
+    const migrationSql = statements.join('\n');
+    const metadata = getMetadataArgsStorage();
+
+    for (const entity of [ReportExportJob, BalanceSnapshot]) {
+      const table = metadata.tables.find((entry) => entry.target === entity);
+      expect(migrationSql).toContain(`"${table?.name}"`);
+
+      for (const column of metadata.columns.filter(
+        (entry) => entry.target === entity,
+      )) {
+        expect(migrationSql).toContain(
+          `"${column.options.name ?? column.propertyName}"`,
+        );
+      }
+    }
+
+    expect(migrationSql).toContain("'XLSX'");
   });
 });
 

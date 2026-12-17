@@ -9,6 +9,7 @@ import {
   Request,
   Res,
   NotFoundException,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -111,10 +112,7 @@ export class AnalyticsController {
       throw new NotFoundException('Export file not available');
     }
     res.setHeader('Content-Type', contentType);
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${filename}"`,
-    );
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(buffer);
   }
 }
@@ -129,7 +127,7 @@ export class TransactionCategoryController {
   @ApiOperation({ summary: 'Manually reassign a transaction category' })
   async assignCategory(
     @Request() req,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignCategoryDto,
   ) {
     return this.analyticsService.assignCategory(

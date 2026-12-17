@@ -232,6 +232,29 @@ describe('KYC E2E Tests', () => {
   });
 
   describe('POST /admin/kyc/reject', () => {
+    it('should reject invalid rejection payloads', async () => {
+      const applicationId = '00000000-0000-0000-0000-000000000000';
+      const endpoint = `/v1/admin/kyc/${applicationId}/reject`;
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 'r'.repeat(256) })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 12345 })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 'Valid rejection reason', requireResubmission: 'true' })
+        .expect(400);
+    });
+
     it('should reject KYC and set RESUBMISSION_REQUIRED status', async () => {
       // Submit KYC
       const kycResponse = await request(app.getHttpServer())

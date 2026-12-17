@@ -10,7 +10,10 @@ import {
   MaxLength,
   ArrayMaxSize,
   Min,
+  Max,
+  IsInt,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   TransactionStatus,
@@ -227,7 +230,8 @@ export class TransactionQueryDto {
     default: 1,
   })
   @IsOptional()
-  @IsNumber()
+  @Type(() => Number)
+  @IsInt()
   @Min(1)
   page?: number;
 
@@ -238,8 +242,10 @@ export class TransactionQueryDto {
     default: 20,
   })
   @IsOptional()
-  @IsNumber()
+  @Type(() => Number)
+  @IsInt()
   @Min(1)
+  @Max(100)
   limit?: number;
 }
 

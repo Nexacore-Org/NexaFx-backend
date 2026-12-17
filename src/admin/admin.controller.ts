@@ -23,12 +23,10 @@ import {
 } from '@nestjs/swagger';
 import { AdminService } from './admin.service';
 import { KycService } from '../kyc/kyc.service';
-import { KycStatus } from '../kyc/entities/kyc-application.entity';
 import { RejectKycDto } from '../kyc/dtos/kyc-reject';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { DataRequestType } from '../users/entities/data-request.entity';
 import { UserRole } from '../users/user.entity';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserQueryDto } from './dto/user-query.dto';
@@ -46,6 +44,11 @@ import { AdminAuditLogsQueryDto } from './dto/admin-audit-logs-query.dto';
 import { AdminAuditLogsExportQueryDto } from './dto/admin-audit-logs-export-query.dto';
 import { UserKycTier } from '../users/user.entity';
 import { RedisService } from '../common/services/redis.service';
+import {
+  DataRequestFilterDto,
+  DataRequestQueryDto,
+} from './dto/data-request-query.dto';
+import { KycQueueQueryDto } from './dto/kyc-queue-query.dto';
 
 @ApiTags('Admin')
 @ApiBearerAuth()
@@ -187,9 +190,9 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'User not found' })
   async getUserRequests(
     @Param('id', ParseUUIDPipe) id: string,
-    @Query('type') type?: DataRequestType,
+    @Query() query: DataRequestFilterDto,
   ) {
-    return this.adminService.getUserRequests(id, type);
+    return this.adminService.getUserRequests(id, query);
   }
 
   @Patch('users/:id/data-requests/:requestId/process')
@@ -227,11 +230,8 @@ export class AdminController {
   @ApiResponse({ status: 200, description: 'Returns all data requests' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
-  async getAllRequests(
-    @Query('type') type?: DataRequestType,
-    @Query('status') status?: string,
-  ) {
-    return this.adminService.getAllRequests(type, status);
+  async getAllRequests(@Query() query: DataRequestQueryDto) {
+    return this.adminService.getAllRequests(query);
   }
 
   @Get('transactions')
@@ -305,13 +305,13 @@ export class AdminController {
 
   @Get('kyc')
   @ApiOperation({ summary: 'Get KYC applications queue (Admin only)' })
-  async getKycQueue(
-    @Query('tier') tier?: UserKycTier.STANDARD | UserKycTier.ENHANCED,
-    @Query('status') status?: KycStatus,
-    @Query('page') page: number = 1,
-    @Query('limit') limit: number = 20,
-  ) {
-    return this.kycService.getKycQueue(tier, status, page, limit);
+  async getKycQueue(@Query() query: KycQueueQueryDto) {
+    return this.kycService.getKycQueue(
+      query.tier,
+      query.status,
+      query.page,
+      query.limit,
+    );
   }
 
   @Post('kyc/:id/approve')
@@ -327,9 +327,10 @@ export class AdminController {
   @Post('kyc/:id/reject')
   @Audit('admin.kyc_reject')
   @ApiOperation({ summary: 'Reject a KYC application (Admin only)' })
+  @ApiBody({ type: RejectKycDto })
   async rejectKyc(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: { reason: string; requireResubmission?: boolean },
+    @Body() dto: RejectKycDto,
     @CurrentUser() admin: { userId: string },
   ) {
     return this.kycService.rejectKyc(

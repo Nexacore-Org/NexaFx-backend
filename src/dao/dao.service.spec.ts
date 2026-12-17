@@ -9,7 +9,7 @@ import {
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { User } from '../users/user.entity';
 import { IdempotencyService } from '../common/services/idempotency.service';
-import { Address, nativeToScVal } from 'stellar-sdk';
+import { Address, nativeToScVal } from '@stellar/stellar-sdk';
 
 const mockSorobanServer = {
   getNetwork: jest.fn().mockResolvedValue({ passphrase: 'Test SDF' }),

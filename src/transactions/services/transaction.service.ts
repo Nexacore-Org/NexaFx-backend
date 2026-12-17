@@ -1647,7 +1647,7 @@ export class TransactionsService {
     query?: TransactionQueryDto,
   ): Promise<{ transactions: any[]; total: number }> {
     const page = Math.max(1, query?.page ?? 1);
-    const limit = Math.max(1, query?.limit ?? 20);
+    const limit = Math.min(100, Math.max(1, query?.limit ?? 20));
 
     const queryBuilder = this.transactionRepository
       .createQueryBuilder('transaction')

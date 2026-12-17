@@ -6,6 +6,7 @@
   CreateDateColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import type { User } from '../user.entity';
 
 export enum DataRequestType {
   EXPORT = 'EXPORT',
@@ -64,4 +65,6 @@ export class DataRequest {
 
   @UpdateDateColumn({ type: 'timestamp with time zone' })
   updatedAt: Date;
+
+  user?: Pick<User, 'id' | 'email' | 'firstName' | 'lastName'>;
 }

@@ -9,19 +9,30 @@ import {
 export interface HoldingSnapshot {
   currency: string;
   amount: number;
-  usdValue: number;
-  percent: number;
+  usdValue: number | null;
+  priced: boolean;
+  percent: number | null;
 }
 
 @Entity('portfolio_snapshots')
-@Index(['userId', 'createdAt'])
+@Index('IDX_portfolio_snapshots_userId_createdAt', ['userId', 'createdAt'])
+@Index(
+  'UQ_portfolio_snapshots_userId_snapshotDate',
+  ['userId', 'snapshotDate'],
+  {
+    unique: true,
+  },
+)
 export class PortfolioSnapshot {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
   @Column({ type: 'uuid' })
-  @Index()
+  @Index('IDX_portfolio_snapshots_userId')
   userId: string;
+
+  @Column({ type: 'date' })
+  snapshotDate: string;
 
   /** Total portfolio value in USD at snapshot time */
   @Column({

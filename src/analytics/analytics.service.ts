@@ -64,17 +64,6 @@ export interface BalanceDataPoint {
 export class AnalyticsService {
   private readonly logger = new Logger(AnalyticsService.name);
 
-  private readonly SYSTEM_CATEGORIES = [
-    { name: 'Transfers', icon: '↗️', color: '#3b82f6' },
-    { name: 'Exchange', icon: '🔄', color: '#8b5cf6' },
-    { name: 'Savings', icon: '🏦', color: '#10b981' },
-    { name: 'Fees', icon: '💸', color: '#ef4444' },
-    { name: 'Referral Rewards', icon: '🎁', color: '#f59e0b' },
-    { name: 'Escrow', icon: '🔒', color: '#6366f1' },
-    { name: 'Payroll', icon: '📋', color: '#14b8a6' },
-    { name: 'Other', icon: '📦', color: '#6b7280' },
-  ];
-
   constructor(
     @InjectRepository(Transaction)
     private readonly transactionRepository: Repository<Transaction>,
@@ -141,7 +130,7 @@ export class AnalyticsService {
       throw new ForbiddenException('You do not own this category');
     }
 
-    transaction.metadata = { ...(transaction.metadata || {}), categoryId };
+    transaction.categoryId = categoryId;
     return this.transactionRepository.save(transaction);
   }
 
@@ -194,7 +183,7 @@ export class AnalyticsService {
       0,
     );
 
-    const categories = await this.categoryRepository.find();
+    const categories = await this.getCategories(userId);
     const categoryMap = new Map(categories.map((c) => [c.id, c]));
 
     const categoryBuckets = new Map<
@@ -203,7 +192,7 @@ export class AnalyticsService {
     >();
     for (const tx of transactions) {
       if (tx.status !== TransactionStatus.SUCCESS) continue;
-      const catId = tx.metadata?.categoryId || null;
+      const catId = tx.categoryId || null;
       const bucket = categoryBuckets.get(catId) || { amount: 0, count: 0 };
       bucket.amount += this.getConvertedAmount(tx, converted);
       bucket.count += 1;
@@ -248,8 +237,8 @@ export class AnalyticsService {
         convertedCurrency: currency,
         status: t.status,
         createdAt: t.createdAt,
-        category: t.metadata?.categoryId
-          ? categoryMap.get(t.metadata.categoryId)?.name || 'Uncategorized'
+        category: t.categoryId
+          ? categoryMap.get(t.categoryId)?.name || 'Uncategorized'
           : 'Uncategorized',
       }));
 
@@ -413,7 +402,7 @@ export class AnalyticsService {
         order: { createdAt: 'ASC' },
       });
 
-      const categories = await this.categoryRepository.find();
+      const categories = await this.getCategories(job.userId);
       const categoryMap = new Map(categories.map((c) => [c.id, c]));
 
       let buffer: Buffer;
@@ -468,7 +457,7 @@ export class AnalyticsService {
       csvStream.on('error', reject);
 
       for (const tx of transactions) {
-        const catId = tx.metadata?.categoryId;
+        const catId = tx.categoryId;
         const cat = catId ? categoryMap.get(catId) : null;
         csvStream.write({
           id: sanitizeSpreadsheetCell(tx.id),
@@ -478,7 +467,9 @@ export class AnalyticsService {
           status: sanitizeSpreadsheetCell(tx.status),
           category: sanitizeSpreadsheetCell(cat?.name || 'Uncategorized'),
           categoryIcon: sanitizeSpreadsheetCell(cat?.icon || ''),
-          counterparty: sanitizeSpreadsheetCell(tx.metadata?.counterparty || ''),
+          counterparty: sanitizeSpreadsheetCell(
+            tx.metadata?.counterparty || '',
+          ),
           date: tx.createdAt.toISOString(),
           txHash: sanitizeSpreadsheetCell(tx.txHash || ''),
           fee: tx.feeAmount || '0',
@@ -545,7 +536,7 @@ export class AnalyticsService {
         { amount: number; count: number }
       >();
       for (const tx of successful) {
-        const catId = tx.metadata?.categoryId || 'uncategorized';
+        const catId = tx.categoryId || 'uncategorized';
         const b = categoryBuckets.get(catId) || { amount: 0, count: 0 };
         b.amount += parseFloat(tx.amount);
         b.count += 1;
@@ -579,7 +570,7 @@ export class AnalyticsService {
       doc.fontSize(8);
       let ty = doc.y;
       for (const tx of transactions) {
-        const catId = tx.metadata?.categoryId;
+        const catId = tx.categoryId;
         const cat = catId ? categoryMap.get(catId) : null;
         if (ty > 720) {
           doc.addPage();
@@ -637,36 +628,6 @@ export class AnalyticsService {
     return parseFloat(tx.amount) * rate;
   }
 
-  autoAssignCategory(txType: TransactionType, metadata?: any): string | null {
-    switch (txType) {
-      case TransactionType.SWAP:
-        return 'Exchange';
-      case TransactionType.WITHDRAW:
-        return 'Transfers';
-      case TransactionType.DEPOSIT: {
-        if (metadata?.source === 'batch' || metadata?.batchPayment) {
-          return 'Payroll';
-        }
-        if (metadata?.source === 'referral') {
-          return 'Referral Rewards';
-        }
-        if (metadata?.source === 'savings') {
-          return 'Savings';
-        }
-        return 'Transfers';
-      }
-      default:
-        return 'Other';
-    }
-  }
-
-  async resolveCategoryByName(name: string): Promise<string | null> {
-    const cat = await this.categoryRepository.findOne({
-      where: { name, isSystem: true },
-    });
-    return cat?.id || null;
-  }
-
   async getExportJob(jobId: string, userId: string): Promise<ReportExportJob> {
     const job = await this.exportJobRepository.findOne({
       where: { id: jobId, userId },
@@ -703,7 +664,7 @@ export class AnalyticsService {
       },
       order: { createdAt: 'ASC' },
     });
-    const categories = await this.categoryRepository.find();
+    const categories = await this.getCategories(userId);
     const categoryMap = new Map(categories.map((c) => [c.id, c]));
     const fallback = `report-${job.id.slice(0, 8)}`;
 

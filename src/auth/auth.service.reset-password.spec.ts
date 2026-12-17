@@ -32,6 +32,7 @@ import { WalletsService } from '../wallets/wallets.service';
 import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { OAuthAccount } from './entities/oauth-account.entity';
 import { ResetPasswordDto } from './dto/reset-password.dto';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -67,9 +68,11 @@ const mockUsersService = {
   findByEmail: jest.fn(),
   updateByUserId: jest.fn(),
   updatePassword: jest.fn(),
+  bumpTokenVersion: jest.fn(),
 };
 
 const mockOtpsService = {
+  generateOtp: jest.fn(),
   validateOtp: jest.fn(),
   invalidateAllUserOtps: jest.fn(),
 };
@@ -96,7 +99,11 @@ const mockTwoFactorService = { verifyTotpCode: jest.fn() };
 const mockWalletsService = { seedPrimaryWalletFromUserCredentials: jest.fn() };
 const mockPasswordResetAttemptRepository = {
   count: jest.fn().mockResolvedValue(0),
-  save: jest.fn(),
+  save: jest.fn().mockResolvedValue(undefined),
+};
+const mockRedisClient = {
+  eval: jest.fn().mockResolvedValue(1),
+  set: jest.fn().mockResolvedValue('OK'),
 };
 
 // ---------------------------------------------------------------------------
@@ -141,10 +148,79 @@ describe('AuthService.resetPassword()', () => {
             save: jest.fn(),
           },
         },
+        { provide: REDIS_CLIENT, useValue: mockRedisClient },
       ],
     }).compile();
 
     service = module.get<AuthService>(AuthService);
+  });
+
+  describe('forgotPassword rate limiting', () => {
+    const genericMessage =
+      'If an account exists with this email, password reset instructions have been sent.';
+
+    it.each([
+      ['unknown email', null],
+      ['known email', makeUser()],
+    ])(
+      'returns the generic response for a rate-limited %s',
+      async (_label, user) => {
+        mockUsersService.findByEmail.mockResolvedValue(user);
+        mockRedisClient.eval.mockResolvedValue(4);
+
+        await expect(
+          service.forgotPassword({ email: 'trader@nexafx.com' } as any),
+        ).resolves.toEqual({ message: genericMessage });
+
+        expect(mockOtpDeliveryService.sendOtp).not.toHaveBeenCalled();
+        expect(mockRedisClient.eval).toHaveBeenCalledWith(
+          expect.any(String),
+          1,
+          expect.stringMatching(/^auth:password-reset:attempts:/),
+          3600,
+        );
+      },
+    );
+
+    it('sends an OTP for an allowed verified address and records its client IP', async () => {
+      const user = makeUser();
+      mockUsersService.findByEmail.mockResolvedValue(user);
+      mockRedisClient.eval.mockResolvedValue(1);
+      mockOtpsService.generateOtp.mockResolvedValue('123456');
+
+      await service.forgotPassword(
+        { email: ' Trader@NexaFx.com ' },
+        '203.0.113.8',
+        'test-agent',
+      );
+
+      expect(mockPasswordResetAttemptRepository.save).toHaveBeenCalledWith({
+        email: 'trader@nexafx.com',
+        ipAddress: '203.0.113.8',
+      });
+      expect(mockOtpDeliveryService.sendOtp).toHaveBeenCalled();
+    });
+  });
+
+  describe('resendSignupOtp rate limiting', () => {
+    it('uses Redis SET NX and does not send when another instance owns the cooldown', async () => {
+      mockUsersService.findByEmail.mockResolvedValue(
+        makeUser({ isVerified: false }),
+      );
+      mockRedisClient.set.mockResolvedValue(null);
+
+      const result = await service.resendSignupOtp('trader@nexafx.com');
+
+      expect(result.message).toContain('If a pending signup exists');
+      expect(mockRedisClient.set).toHaveBeenCalledWith(
+        'auth:signup:resend:user-uuid-1',
+        '1',
+        'EX',
+        expect.any(Number),
+        'NX',
+      );
+      expect(mockOtpDeliveryService.sendOtp).not.toHaveBeenCalled();
+    });
   });
 
   // -------------------------------------------------------------------------

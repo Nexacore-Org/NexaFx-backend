@@ -23,6 +23,7 @@ import { OAuthCodeService } from './oauth-code.service';
 import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { OAuthAccount } from './entities/oauth-account.entity';
 import { OtpType } from '../otps/otp.entity';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
 
 jest.mock('bcrypt', () => ({
   compare: jest.fn(),
@@ -35,8 +36,12 @@ describe('AuthService password policy actions', () => {
     findById: jest.fn(),
     updatePassword: jest.fn(),
     updateByUserId: jest.fn(),
+    bumpTokenVersion: jest.fn(),
   };
-  const otpsService = { validateOtp: jest.fn(), invalidateAllUserOtps: jest.fn() };
+  const otpsService = {
+    validateOtp: jest.fn(),
+    invalidateAllUserOtps: jest.fn(),
+  };
   const refreshTokensService = { revokeAllUserTokens: jest.fn() };
   const auditLogsService = { logAuthEvent: jest.fn() };
 
@@ -49,8 +54,14 @@ describe('AuthService password policy actions', () => {
         { provide: OtpsService, useValue: otpsService },
         { provide: RefreshTokensService, useValue: refreshTokensService },
         { provide: OtpDeliveryService, useValue: { sendOtp: jest.fn() } },
-        { provide: JwtService, useValue: { sign: jest.fn(), verify: jest.fn() } },
-        { provide: ConfigService, useValue: { get: jest.fn().mockReturnValue('15m') } },
+        {
+          provide: JwtService,
+          useValue: { sign: jest.fn(), verify: jest.fn() },
+        },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn().mockReturnValue('15m') },
+        },
         { provide: StellarService, useValue: {} },
         { provide: EncryptionService, useValue: {} },
         { provide: AuditLogsService, useValue: auditLogsService },
@@ -58,11 +69,35 @@ describe('AuthService password policy actions', () => {
         { provide: TwoFactorService, useValue: {} },
         { provide: WalletsService, useValue: {} },
         { provide: I18nService, useValue: { translate: jest.fn((k) => k) } },
-        { provide: UnifiedActivityFeedService, useValue: { append: jest.fn() } },
+        {
+          provide: UnifiedActivityFeedService,
+          useValue: { append: jest.fn() },
+        },
         { provide: GdprService, useValue: {} },
-        { provide: OAuthCodeService, useValue: { consume: jest.fn(), issue: jest.fn() } },
-        { provide: getRepositoryToken(PasswordResetAttempt), useValue: { count: jest.fn(), save: jest.fn() } },
-        { provide: getRepositoryToken(OAuthAccount), useValue: { findOne: jest.fn(), save: jest.fn(), delete: jest.fn(), create: jest.fn() } },
+        {
+          provide: OAuthCodeService,
+          useValue: { consume: jest.fn(), issue: jest.fn() },
+        },
+        {
+          provide: getRepositoryToken(PasswordResetAttempt),
+          useValue: { count: jest.fn(), save: jest.fn() },
+        },
+        {
+          provide: getRepositoryToken(OAuthAccount),
+          useValue: {
+            findOne: jest.fn(),
+            save: jest.fn(),
+            delete: jest.fn(),
+            create: jest.fn(),
+          },
+        },
+        {
+          provide: REDIS_CLIENT,
+          useValue: {
+            eval: jest.fn().mockResolvedValue(1),
+            set: jest.fn().mockResolvedValue('OK'),
+          },
+        },
       ],
     }).compile();
     service = module.get(AuthService);
@@ -72,7 +107,10 @@ describe('AuthService password policy actions', () => {
     usersService.findById.mockResolvedValue({ id: 'u1', password: 'hash' });
     (bcrypt.compare as jest.Mock).mockResolvedValue(true);
     await expect(
-      service.changePassword('u1', { oldPassword: 'OldPass123!!', newPassword: 'SamePass123!!' } as any),
+      service.changePassword('u1', {
+        oldPassword: 'OldPass123!!',
+        newPassword: 'SamePass123!!',
+      } as any),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
@@ -80,6 +118,7 @@ describe('AuthService password policy actions', () => {
     usersService.findById.mockResolvedValue({ id: 'u1', password: null });
     otpsService.validateOtp.mockResolvedValue(true);
     await service.setPassword('u1', 'NewStrongPass123!', '123456', 'ip', 'ua');
+    expect(usersService.bumpTokenVersion).toHaveBeenCalledWith('u1');
     expect(otpsService.validateOtp).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'u1' }),
       '123456',
@@ -90,7 +129,9 @@ describe('AuthService password policy actions', () => {
     expect(auditLogsService.logAuthEvent).toHaveBeenCalledWith(
       'u1',
       AuditAction.PASSWORD_RESET_COMPLETE,
-      expect.objectContaining({ reason: expect.stringContaining('set password') }),
+      expect.objectContaining({
+        reason: expect.stringContaining('set password'),
+      }),
     );
   });
 });

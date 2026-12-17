@@ -14,7 +14,11 @@ import {
   ExportJobStatus,
   ExportFormat,
 } from './entities/report-export-job.entity';
-import { Transaction } from '../transactions/entities/transaction.entity';
+import {
+  Transaction,
+  TransactionStatus,
+  TransactionType,
+} from '../transactions/entities/transaction.entity';
 import { User } from '../users/user.entity';
 import { UsersService } from '../users/users.service';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
@@ -131,7 +135,7 @@ describe('AnalyticsService', () => {
   describe('assignCategory', () => {
     const transaction = { id: 'tx-1', userId, metadata: { existing: true } };
 
-    it('writes the category id into the transaction metadata', async () => {
+    it('writes the category id into the transaction column', async () => {
       mockTransactionRepository.findOne.mockResolvedValue({ ...transaction });
       mockCategoryRepository.findOne.mockResolvedValue({
         id: 'cat-1',
@@ -142,13 +146,55 @@ describe('AnalyticsService', () => {
 
       const result = await service.assignCategory('tx-1', userId, 'cat-1');
 
-      expect(result.metadata).toEqual({
-        existing: true,
-        categoryId: 'cat-1',
-      });
+      expect(result.categoryId).toBe('cat-1');
+      expect(result.metadata).toEqual({ existing: true });
       expect(mockTransactionRepository.save).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'tx-1' }),
       );
+    });
+
+    it('uses the transaction category column and only loads visible categories', async () => {
+      mockTransactionRepository.find.mockResolvedValue([
+        {
+          id: 'tx-1',
+          userId,
+          type: TransactionType.WITHDRAW,
+          amount: '25',
+          currency: 'USD',
+          status: TransactionStatus.SUCCESS,
+          createdAt: new Date(),
+          categoryId: 'cat-1',
+        },
+      ]);
+      mockCategoryRepository.find.mockResolvedValue([
+        {
+          id: 'cat-1',
+          name: 'Food',
+          icon: '🍕',
+          color: '#EF4444',
+          isSystem: false,
+          userId,
+        },
+      ]);
+
+      const result = await service.getMonthlySummary(
+        userId,
+        new Date().getFullYear(),
+        new Date().getMonth() + 1,
+      );
+
+      expect(mockCategoryRepository.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: [{ isSystem: true }, { userId }],
+        }),
+      );
+      expect(result.breakdown).toEqual([
+        expect.objectContaining({
+          categoryId: 'cat-1',
+          categoryName: 'Food',
+          amount: 25,
+        }),
+      ]);
     });
 
     it('rejects an unknown transaction', async () => {
@@ -338,21 +384,6 @@ describe('AnalyticsService', () => {
         where: { userId },
         order: { snapshotDate: 'DESC' },
       });
-    });
-  });
-
-  describe('autoAssignCategory', () => {
-    it('maps transaction types onto system category names', () => {
-      expect(service.autoAssignCategory('SWAP' as any)).toBe('Exchange');
-      expect(service.autoAssignCategory('WITHDRAW' as any)).toBe('Transfers');
-      expect(service.autoAssignCategory('DEPOSIT' as any)).toBe('Transfers');
-      expect(
-        service.autoAssignCategory('DEPOSIT' as any, { source: 'batch' }),
-      ).toBe('Payroll');
-      expect(
-        service.autoAssignCategory('DEPOSIT' as any, { source: 'savings' }),
-      ).toBe('Savings');
-      expect(service.autoAssignCategory('UNKNOWN' as any)).toBe('Other');
     });
   });
 });

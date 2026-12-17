@@ -114,6 +114,32 @@ describe('UsersService', () => {
     stellarService = (moduleRef as any).get(StellarService);
   });
 
+  it('bumps tokenVersion atomically and updates account state in the same query', async () => {
+    const queryBuilder = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
+    jest
+      .spyOn(userRepository, 'createQueryBuilder')
+      .mockReturnValue(queryBuilder as never);
+
+    await service.bumpTokenVersion('user-123', { isSuspended: true });
+
+    expect(queryBuilder.update).toHaveBeenCalledWith(User);
+    expect(queryBuilder.where).toHaveBeenCalledWith('id = :userId', {
+      userId: 'user-123',
+    });
+    const updateData = queryBuilder.set.mock.calls[0][0];
+    expect(updateData).toEqual({
+      isSuspended: true,
+      tokenVersion: expect.any(Function),
+    });
+    expect(updateData.tokenVersion()).toBe('COALESCE("tokenVersion", 0) + 1');
+    expect(queryBuilder.execute).toHaveBeenCalled();
+  });
+
   describe('getProfile', () => {
     it('should return profile with balances and balanceLastSyncedAt fields', async () => {
       jest.spyOn(userRepository, 'findOne').mockResolvedValue(mockUser);
@@ -315,7 +341,8 @@ describe('UsersService', () => {
   describe('createUser without a password', () => {
     const baseParams = {
       email: 'oauth-only@example.com',
-      walletPublicKey: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      walletPublicKey:
+        'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       walletSecretKeyEncrypted: 'encrypted',
       referralCode: 'OAUTH123',
     };
@@ -359,9 +386,9 @@ describe('UsersService', () => {
         returning: jest.fn().mockReturnThis(),
         execute: jest.fn(),
       };
-      (userRepository.createQueryBuilder as unknown as jest.Mock).mockReturnValue(
-        qb,
-      );
+      (
+        userRepository.createQueryBuilder as unknown as jest.Mock
+      ).mockReturnValue(qb);
       return qb;
     };
 

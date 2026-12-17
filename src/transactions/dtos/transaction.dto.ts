@@ -11,7 +11,6 @@ import {
   ArrayMaxSize,
   Min,
   Matches,
-  Max,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { IsStellarPublicKey } from '../../common/decorators/is-stellar-public-key.decorator';

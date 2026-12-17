@@ -32,6 +32,7 @@ describe('TwoFactorService', () => {
   let usersService: {
     findById: jest.Mock;
     updateByUserId: jest.Mock;
+    bumpTokenVersion: jest.Mock;
     incrementTwoFactorFailedAttempts: jest.Mock;
     acceptTotpStep: jest.Mock;
   };
@@ -68,6 +69,7 @@ describe('TwoFactorService', () => {
     usersService = {
       findById: jest.fn(),
       updateByUserId: jest.fn().mockResolvedValue(undefined),
+      bumpTokenVersion: jest.fn().mockResolvedValue(undefined),
       incrementTwoFactorFailedAttempts: jest.fn().mockResolvedValue(1),
       acceptTotpStep: jest.fn().mockResolvedValue(true),
     };
@@ -186,9 +188,9 @@ describe('TwoFactorService', () => {
       expect(usersService.updateByUserId).toHaveBeenCalledWith(
         'user-1',
         expect.objectContaining({
-          twoFactorSecret: expect.any(String),
-          pendingTwoFactorSecret: null,
           isTwoFactorEnabled: true,
+          pendingTwoFactorSecret: null,
+          twoFactorSecret: expect.any(String),
         }),
       );
       expect(repo.delete).toHaveBeenCalledWith({ userId: 'user-1' });
@@ -265,7 +267,7 @@ describe('TwoFactorService', () => {
 
       await service.disableTwoFactor('user-1', '123456');
 
-      expect(usersService.updateByUserId).toHaveBeenCalledWith(
+      expect(usersService.bumpTokenVersion).toHaveBeenCalledWith(
         'user-1',
         expect.objectContaining({
           isTwoFactorEnabled: false,

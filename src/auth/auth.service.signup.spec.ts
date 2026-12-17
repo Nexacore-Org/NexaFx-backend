@@ -20,6 +20,7 @@ import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-act
 import { GdprService } from '../modules/gdpr/gdpr.service';
 import { PasswordResetAttempt } from './entities/password-reset-attempt.entity';
 import { OAuthAccount } from './entities/oauth-account.entity';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
 
 const EMAIL = 'pending@example.com';
 
@@ -35,8 +36,13 @@ describe('AuthService signup', () => {
     updateByUserId: jest.fn().mockResolvedValue(undefined),
     deleteById: jest.fn().mockResolvedValue(undefined),
   };
-  const otpsService = { generateOtp: jest.fn().mockReturnValue('123456'), invalidateAllUserOtps: jest.fn() };
-  const otpDeliveryService = { sendOtp: jest.fn().mockResolvedValue(undefined) };
+  const otpsService = {
+    generateOtp: jest.fn().mockReturnValue('123456'),
+    invalidateAllUserOtps: jest.fn(),
+  };
+  const otpDeliveryService = {
+    sendOtp: jest.fn().mockResolvedValue(undefined),
+  };
   const stellarService = {
     generateWallet: jest
       .fn()
@@ -79,20 +85,36 @@ describe('AuthService signup', () => {
         AuthService,
         { provide: UsersService, useValue: usersService },
         { provide: OtpsService, useValue: otpsService },
-        { provide: RefreshTokensService, useValue: { createRefreshToken: jest.fn() } },
+        {
+          provide: RefreshTokensService,
+          useValue: { createRefreshToken: jest.fn() },
+        },
         { provide: OtpDeliveryService, useValue: otpDeliveryService },
-        { provide: JwtService, useValue: { sign: jest.fn(), verify: jest.fn() } },
+        {
+          provide: JwtService,
+          useValue: { sign: jest.fn(), verify: jest.fn() },
+        },
         {
           provide: ConfigService,
-          useValue: { get: jest.fn((key: string) => (key === 'PRIVACY_POLICY_VERSION' ? '2.0' : undefined)) },
+          useValue: {
+            get: jest.fn((key: string) =>
+              key === 'PRIVACY_POLICY_VERSION' ? '2.0' : undefined,
+            ),
+          },
         },
         { provide: StellarService, useValue: stellarService },
-        { provide: EncryptionService, useValue: { encrypt: jest.fn((v: string) => v) } },
+        {
+          provide: EncryptionService,
+          useValue: { encrypt: jest.fn((v: string) => v) },
+        },
         { provide: AuditLogsService, useValue: { logAuthEvent: jest.fn() } },
         { provide: ReferralsService, useValue: referralsService },
         { provide: TwoFactorService, useValue: {} },
         { provide: WalletsService, useValue: walletsService },
-        { provide: UnifiedActivityFeedService, useValue: { append: jest.fn() } },
+        {
+          provide: UnifiedActivityFeedService,
+          useValue: { append: jest.fn() },
+        },
         { provide: GdprService, useValue: gdprService },
         {
           provide: getRepositoryToken(PasswordResetAttempt),
@@ -101,6 +123,13 @@ describe('AuthService signup', () => {
         {
           provide: getRepositoryToken(OAuthAccount),
           useValue: { findOne: jest.fn(), save: jest.fn() },
+        },
+        {
+          provide: REDIS_CLIENT,
+          useValue: {
+            eval: jest.fn().mockResolvedValue(1),
+            set: jest.fn().mockResolvedValue('OK'),
+          },
         },
       ],
     }).compile();
@@ -139,7 +168,9 @@ describe('AuthService signup', () => {
       await service.signup(dto({ consentGdpr: true, referralCode: 'REF123' }));
 
       expect(stellarService.generateWallet).not.toHaveBeenCalled();
-      expect(walletsService.seedPrimaryWalletFromUserCredentials).not.toHaveBeenCalled();
+      expect(
+        walletsService.seedPrimaryWalletFromUserCredentials,
+      ).not.toHaveBeenCalled();
       expect(gdprService.recordConsent).not.toHaveBeenCalled();
       expect(referralsService.createPendingReferral).not.toHaveBeenCalled();
     });
@@ -169,7 +200,10 @@ describe('AuthService signup', () => {
 
   describe('signup for a verified address', () => {
     it('returns the generic message and writes nothing', async () => {
-      usersService.findByEmail.mockResolvedValue({ ...pendingUser, isVerified: true });
+      usersService.findByEmail.mockResolvedValue({
+        ...pendingUser,
+        isVerified: true,
+      });
 
       const result = await service.signup(dto());
 

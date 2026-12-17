@@ -170,7 +170,7 @@ export class TwoFactorController {
   async recover(
     @Body() dto: RecoverTwoFactorDto,
   ): Promise<{ accessToken: string; expiresIn: number }> {
-    const userId = this.authService.getUserIdFromPartialAuth(
+    const userId = await this.authService.getUserIdFromPartialAuth(
       dto.twoFactorToken,
     );
     await this.twoFactorService.consumeBackupCode(userId, dto.backupCode);

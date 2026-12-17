@@ -142,9 +142,8 @@ export class TwoFactorService {
       throw new UnauthorizedException('Invalid two-factor code');
     }
 
-    await this.usersService.updateByUserId(userId, {
+    await this.usersService.bumpTokenVersion(userId, {
       isTwoFactorEnabled: false,
-      tokenVersion: (user.tokenVersion ?? 0) + 1,
       twoFactorSecret: null,
       pendingTwoFactorSecret: null,
       lastTotpStep: null,
@@ -307,9 +306,7 @@ export class TwoFactorService {
 
     const step = this.matchTotpStep(encryptedSecret, totpCode);
     const isReplay =
-      step !== null &&
-      user.lastTotpStep !== null &&
-      step <= user.lastTotpStep;
+      step !== null && user.lastTotpStep !== null && step <= user.lastTotpStep;
 
     if (step === null || isReplay) {
       await this.registerFailedAttempt(user);
@@ -340,7 +337,10 @@ export class TwoFactorService {
    * what makes replay detection possible: window:1 would happily accept the
    * previous step again.
    */
-  private matchTotpStep(encryptedSecret: string, totpCode: string): number | null {
+  private matchTotpStep(
+    encryptedSecret: string,
+    totpCode: string,
+  ): number | null {
     const secret = this.encryptionService.decrypt(encryptedSecret);
     const nowStep = Math.floor(Date.now() / 1000 / TOTP_STEP_SECONDS);
 
@@ -407,7 +407,9 @@ export class TwoFactorService {
         String(DEFAULT_LOCKOUT_MINUTES),
       10,
     );
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LOCKOUT_MINUTES;
+    return Number.isFinite(parsed) && parsed > 0
+      ? parsed
+      : DEFAULT_LOCKOUT_MINUTES;
   }
 
   private async audit(

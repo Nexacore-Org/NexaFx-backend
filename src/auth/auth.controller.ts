@@ -6,7 +6,6 @@ import {
   Body,
   HttpCode,
   HttpStatus,
-  Request,
   Req,
   Res,
   UseGuards,
@@ -75,8 +74,10 @@ export class AuthController {
     },
   })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
-  async login(@Body() loginDto: LoginDto) {
-    return this.authService.login(loginDto);
+  async login(@Body() loginDto: LoginDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.login(loginDto, ipAddress, userAgent);
   }
 
   @Public()
@@ -91,8 +92,14 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Initiate login with email and password (v2)' })
   @ApiBody({ type: LoginDto })
-  async loginV2(@Body() loginDto: LoginDto, @I18n() i18n: I18nContext) {
-    return this.authService.loginV2(loginDto, i18n.lang);
+  async loginV2(
+    @Body() loginDto: LoginDto,
+    @I18n() i18n: I18nContext,
+    @Req() req: any,
+  ) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.loginV2(loginDto, i18n.lang, ipAddress, userAgent);
   }
 
   @Public()
@@ -115,8 +122,10 @@ export class AuthController {
   })
   @ApiResponse({ status: 401, description: 'Invalid or expired OTP' })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
-  async verifyLoginOtp(@Body() verifyDto: VerifyLoginOtpDto) {
-    return this.authService.verifyLoginOtp(verifyDto);
+  async verifyLoginOtp(@Body() verifyDto: VerifyLoginOtpDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.verifyLoginOtp(verifyDto, ipAddress, userAgent);
   }
 
   @Public()
@@ -142,8 +151,13 @@ export class AuthController {
     status: 401,
     description: 'Invalid or expired 2FA token/code',
   })
-  async verifyTwoFactor(@Body() verifyDto: VerifyTwoFactorDto) {
-    return this.authService.verifyTwoFactor(verifyDto);
+  async verifyTwoFactor(
+    @Body() verifyDto: VerifyTwoFactorDto,
+    @Req() req: any,
+  ) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.verifyTwoFactor(verifyDto, ipAddress, userAgent);
   }
 
   @Public()
@@ -169,6 +183,8 @@ export class AuthController {
   })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
   async forgotPassword(@Body() forgotDto: ForgotPasswordDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
     const ipAddress = req.ip || req.connection?.remoteAddress;
     const userAgent = req.get('User-Agent');
     return this.authService.forgotPassword(forgotDto, ipAddress, userAgent);
@@ -228,8 +244,10 @@ export class AuthController {
     status: 401,
     description: 'Invalid or expired OTP, or account not found',
   })
-  async resetPassword(@Body() resetDto: ResetPasswordDto) {
-    return this.authService.resetPassword(resetDto);
+  async resetPassword(@Body() resetDto: ResetPasswordDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.resetPassword(resetDto, ipAddress, userAgent);
   }
 
   @Post('change-password')
@@ -408,7 +426,8 @@ export class AuthController {
     const ipAddress = req.ip || req.connection.remoteAddress;
     const userAgent = req.get('User-Agent');
 
-    return this.authService.logoutAllDevices(userId, ipAddress, userAgent);
+    await this.authService.logoutAllDevices(userId, ipAddress, userAgent);
+    return { message: 'Logged out from all devices successfully' };
   }
 
   /** Completes an OAuth callback and redirects with a one-time code, never a token. */

@@ -1,3 +1,9 @@
+// webhook.service imports '@nestjs/bull', which is not installed; stub it so
+// this spec can load (flagged to the webhooks owner).
+jest.mock('../webhooks/services/webhook.service', () => ({
+  WebhookService: class WebhookService {},
+}));
+
 import { KycController, ApplyKycDto } from './kyc.controller';
 import { KycService } from './kyc.service';
 import { CurrentUserPayload } from '../auth/decorators/current-user.decorator';

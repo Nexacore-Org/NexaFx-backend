@@ -1,12 +1,8 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Logger } from '@nestjs/common';
-import { Job } from 'bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Inject, Logger } from '@nestjs/common';
+import { Job, Queue } from 'bullmq';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { S3Client } from '@aws-sdk/client-s3';
-import { Upload } from '@aws-sdk/lib-storage';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { GetObjectCommand } from '@aws-sdk/client-s3';
 import * as archiver from 'archiver';
 import { ConfigService } from '@nestjs/config';
 import { instanceToPlain } from 'class-transformer';
@@ -23,13 +19,22 @@ import { KYCApplication } from '../../../kyc/entities/kyc-application.entity';
 import { AuditLog } from '../../../audit-logs/entities/audit-log.entity';
 import { Referral } from '../../../referrals/entities/referral.entity';
 import { RateAlert } from '../../../rate-alerts/entities/rate-alert.entity';
+import {
+  STORAGE_SERVICE_TOKEN,
+  StorageService,
+} from '../../storage/storage.service';
+
+/** Export links (and the archives behind them) live for 48 hours. */
+export const EXPORT_TTL_SECONDS = 48 * 3600;
 
 @Processor('gdpr-export')
 export class ExportProcessor extends WorkerHost {
   private readonly logger = new Logger(ExportProcessor.name);
-  private s3Client: S3Client;
 
   constructor(
+    @Inject(STORAGE_SERVICE_TOKEN)
+    private readonly storageService: StorageService,
+    @InjectQueue('gdpr-export') private readonly exportQueue: Queue,
     private readonly configService: ConfigService,
     @InjectRepository(User) private userRepository: Repository<User>,
     @InjectRepository(Wallet) private walletRepository: Repository<Wallet>,
@@ -49,43 +54,52 @@ export class ExportProcessor extends WorkerHost {
     private rateAlertRepository: Repository<RateAlert>,
   ) {
     super();
-    this.s3Client = new S3Client({
-      region: this.configService.get<string>('AWS_REGION') || 'us-east-1',
-    });
   }
 
-  async process(job: Job<{ userId: string; email: string }>): Promise<void> {
-    const { userId, email } = job.data;
+  async process(job: Job<any>): Promise<void> {
+    // Scheduled cleanup: archives are removed once their link has expired.
+    if (job.name === 'cleanup') {
+      await this.storageService.delete(job.data.key);
+      return;
+    }
+
+    const { userId, email } = job.data as { userId: string; email: string };
     this.logger.log(`Processing GDPR export for user ${userId}`);
 
     try {
+      // Fail the job up front rather than reporting success with no email.
+      if (
+        !this.configService.get<string>('MAILGUN_API_KEY') ||
+        !this.configService.get<string>('MAILGUN_DOMAIN')
+      ) {
+        throw new Error('Mailgun is not configured; cannot deliver export');
+      }
+
       const data = await this.collectData(userId);
-      const zipStream = this.createZipStream(data);
+      const buffer = await this.streamToBuffer(this.createZipStream(data));
 
-      const bucket =
-        this.configService.get<string>('AWS_S3_BUCKET') || 'nexafx-exports';
-      const key = `exports/nexafx-export-${userId}-${Date.now()}.zip`;
+      // Goes through StorageService so STORAGE_DRIVER=local works too.
+      const key = await this.storageService.upload(
+        {
+          buffer,
+          size: buffer.length,
+          mimetype: 'application/zip',
+          originalname: 'export.zip',
+        } as Express.Multer.File,
+        'exports',
+      );
 
-      // Upload to S3
-      const upload = new Upload({
-        client: this.s3Client,
-        params: {
-          Bucket: bucket,
-          Key: key,
-          Body: zipStream,
-          ContentType: 'application/zip',
-        },
-      });
+      await this.exportQueue.add(
+        'cleanup',
+        { key },
+        { delay: EXPORT_TTL_SECONDS * 1000, removeOnComplete: true },
+      );
 
-      await upload.done();
+      const signedUrl = await this.storageService.getSignedUrl(
+        key,
+        EXPORT_TTL_SECONDS,
+      );
 
-      // Generate signed URL (48 hours expiry)
-      const command = new GetObjectCommand({ Bucket: bucket, Key: key });
-      const signedUrl = await getSignedUrl(this.s3Client, command, {
-        expiresIn: 48 * 3600,
-      });
-
-      // Send email
       await this.sendEmail(email, signedUrl);
       this.logger.log(`Export completed for user ${userId}`);
     } catch (error) {
@@ -174,6 +188,12 @@ export class ExportProcessor extends WorkerHost {
     return passThrough;
   }
 
+  private async streamToBuffer(stream: PassThrough): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks);
+  }
+
   private convertToCSV(data: any[]): string {
     if (!data || data.length === 0) return '';
     const headers = Object.keys(data[0]).filter((key) => {
@@ -203,8 +223,7 @@ export class ExportProcessor extends WorkerHost {
       'no-reply@nexafx.com';
 
     if (!apiKey || !domain) {
-      this.logger.warn('Mailgun config missing, cannot send export email');
-      return;
+      throw new Error('Mailgun config missing, cannot send export email');
     }
 
     const mailgun = new Mailgun(FormData);

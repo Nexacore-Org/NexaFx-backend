@@ -44,7 +44,6 @@ import { AdminAuditLogsQueryDto } from './dto/admin-audit-logs-query.dto';
 import { Logger } from '@nestjs/common';
 import {
   DataRequest,
-  DataRequestType,
   DataRequestStatus,
 } from '../users/entities/data-request.entity';
 import { UpdateUserPlanDto } from './dto/update-user-plan.dto';
@@ -61,6 +60,10 @@ import {
 } from '../database/entities/migration-snapshot.entity';
 import { DataSource } from 'typeorm';
 import { TransactionsService } from '../transactions/services/transaction.service';
+import {
+  DataRequestFilterDto,
+  DataRequestQueryDto,
+} from './dto/data-request-query.dto';
 
 @Injectable()
 export class AdminService {
@@ -664,7 +667,7 @@ export class AdminService {
     return user;
   }
 
-  async getUserRequests(id: string, type?: DataRequestType) {
+  async getUserRequests(id: string, filters: DataRequestFilterDto) {
     const user = await this.getUserById(id);
 
     const query = this.dataRequestRepository
@@ -672,8 +675,12 @@ export class AdminService {
       .where('dr."userId" = :userId', { userId: id })
       .orderBy('dr."requestedAt"', 'DESC');
 
-    if (type) {
-      query.andWhere('dr.type = :type', { type });
+    if (filters.type) {
+      query.andWhere('dr.type = :type', { type: filters.type });
+    }
+
+    if (filters.status) {
+      query.andWhere('dr.status = :status', { status: filters.status });
     }
 
     const requests = await query.getMany();
@@ -751,22 +758,58 @@ export class AdminService {
     return { message: 'Request cancelled successfully', request };
   }
 
-  async getAllRequests(type?: DataRequestType, status?: string) {
+  async getAllRequests(filters: DataRequestQueryDto) {
     const query = this.dataRequestRepository
       .createQueryBuilder('dr')
-      .leftJoinAndSelect('dr.user', 'user')
-      .orderBy('dr."requestedAt"', 'DESC');
+      .leftJoinAndMapOne(
+        'dr.user',
+        User,
+        'user',
+        'user.id = dr.userId',
+      )
+      .select([
+        'dr.id',
+        'dr.userId',
+        'dr.type',
+        'dr.status',
+        'dr.requestedAt',
+        'dr.completedAt',
+        'dr.hardDeletedAt',
+        'dr.downloadUrl',
+        'dr.expiresAt',
+        'dr.createdAt',
+        'dr.updatedAt',
+        'user.id',
+        'user.email',
+        'user.firstName',
+        'user.lastName',
+      ])
+      .orderBy('dr.requestedAt', 'DESC');
 
-    if (type) {
-      query.andWhere('dr.type = :type', { type });
+    if (filters.type) {
+      query.andWhere('dr.type = :type', { type: filters.type });
     }
 
-    if (status) {
-      query.andWhere('dr.status = :status', { status });
+    if (filters.status) {
+      query.andWhere('dr.status = :status', { status: filters.status });
     }
 
-    const requests = await query.getMany();
-    return { requests };
+    const page = filters.page ?? 1;
+    const limit = filters.limit ?? 20;
+    const [requests, total] = await query
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+
+    return {
+      requests,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   async getStats() {

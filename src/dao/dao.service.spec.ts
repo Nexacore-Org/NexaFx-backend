@@ -11,6 +11,15 @@ import { User } from '../users/user.entity';
 import { IdempotencyService } from '../common/services/idempotency.service';
 import { Address, nativeToScVal } from '@stellar/stellar-sdk';
 
+const mockSorobanServer = {
+  getNetwork: jest.fn().mockResolvedValue({ passphrase: 'Test SDF' }),
+  prepareTransaction: jest.fn().mockResolvedValue({ sign: jest.fn() }),
+  sendTransaction: jest
+    .fn()
+    .mockResolvedValue({ hash: 'test-tx-hash', status: 'PENDING' }),
+  getTransaction: jest.fn().mockResolvedValue({ status: 'SUCCESS' }),
+};
+
 // Mock stellar-sdk BEFORE importing DaoService
 jest.mock('stellar-sdk', () => {
   const actual = jest.requireActual('stellar-sdk');
@@ -30,15 +39,7 @@ jest.mock('stellar-sdk', () => {
         toXDR: jest.fn().mockReturnValue('mock-xdr'),
       }),
     })),
-    rpc: {
-      Server: jest.fn().mockImplementation(() => ({
-        getNetwork: jest.fn().mockResolvedValue({ passphrase: 'Test SDF' }),
-        prepareTransaction: jest.fn().mockResolvedValue({ sign: jest.fn() }),
-        sendTransaction: jest
-          .fn()
-          .mockResolvedValue({ hash: 'test-tx-hash', status: 'PENDING' }),
-      })),
-    },
+    rpc: { Server: jest.fn().mockImplementation(() => mockSorobanServer) },
     Horizon: {
       Server: jest.fn().mockImplementation(() => ({
         loadAccount: jest.fn().mockResolvedValue({
@@ -69,6 +70,16 @@ describe('DaoService', () => {
   let idempotencyService: any;
 
   beforeEach(async () => {
+    mockSorobanServer.getNetwork.mockResolvedValue({
+      passphrase: 'Test SDF',
+    });
+    mockSorobanServer.prepareTransaction.mockResolvedValue({ sign: jest.fn() });
+    mockSorobanServer.sendTransaction.mockResolvedValue({
+      hash: 'test-tx-hash',
+      status: 'PENDING',
+    });
+    mockSorobanServer.getTransaction.mockResolvedValue({ status: 'SUCCESS' });
+
     const mockConfigService = {
       get: jest.fn((key: string) => {
         const config: Record<string, any> = {
@@ -142,6 +153,39 @@ describe('DaoService', () => {
         'distribute',
       );
       expect(result.txHash).toBe('test-tx-hash');
+      expect(mockSorobanServer.getTransaction).toHaveBeenCalledWith(
+        'test-tx-hash',
+      );
+    });
+
+    it('does not treat an ERROR submission as a successful transaction', async () => {
+      mockSorobanServer.sendTransaction.mockResolvedValue({
+        hash: 'test-tx-hash',
+        status: 'ERROR',
+      });
+
+      await expect(
+        service.invokeContract(
+          'CAGAKXJ4PKVDG3NB6HVMQXWZQPBQSQXZZZFVBF3RIQAFH2XPZW2JZTY',
+          'distribute',
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      expect(mockSorobanServer.getTransaction).not.toHaveBeenCalled();
+    });
+
+    it('surfaces TRY_AGAIN_LATER so the caller can retry rather than recording success', async () => {
+      mockSorobanServer.sendTransaction.mockResolvedValue({
+        hash: 'test-tx-hash',
+        status: 'TRY_AGAIN_LATER',
+      });
+
+      await expect(
+        service.invokeContract(
+          'CAGAKXJ4PKVDG3NB6HVMQXWZQPBQSQXZZZFVBF3RIQAFH2XPZW2JZTY',
+          'distribute',
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(mockSorobanServer.getTransaction).not.toHaveBeenCalled();
     });
 
     it('rejects any contract or function other than the configured reward target', async () => {
@@ -152,10 +196,7 @@ describe('DaoService', () => {
         ),
       ).rejects.toMatchObject({ status: 400 });
       await expect(
-        service.invokeContract(
-          'COTHERCONTRACT',
-          'distribute',
-        ),
+        service.invokeContract('COTHERCONTRACT', 'distribute'),
       ).rejects.toMatchObject({ status: 400 });
     });
   });
@@ -243,6 +284,25 @@ describe('DaoService', () => {
         requestId,
         userId,
       );
+    });
+
+    it('rejects a recipient without a wallet before creating a distribution row', async () => {
+      userRepo.findOne.mockResolvedValue({
+        id: userId,
+        walletPublicKey: null,
+      });
+
+      await expect(
+        service.distributeReward('admin-1', {
+          userId,
+          requestId,
+          amount: 100,
+          currency: 'XLM',
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(rewardDistributionRepo.create).not.toHaveBeenCalled();
+      expect(service.invokeContract).not.toHaveBeenCalled();
     });
 
     it('returns a previously completed distribution for the same request ID', async () => {

@@ -36,6 +36,8 @@ export interface VoteResults {
   totalEligibleVoters: number;
 }
 
+const SNAPSHOT_BATCH_SIZE = 500;
+
 @Injectable()
 export class ProposalService {
   constructor(
@@ -210,7 +212,7 @@ export class ProposalService {
     }
   }
 
-  @Cron(CronExpression.EVERY_SECOND)
+  @Cron(CronExpression.EVERY_MINUTE)
   async captureDueBalanceSnapshots(): Promise<number> {
     const proposals = await this.proposalRepo.find({
       where: {
@@ -226,6 +228,38 @@ export class ProposalService {
         async (manager) => {
           const userRepo = manager.getRepository(User);
           const snapshotRepo = manager.getRepository(ProposalBalanceSnapshot);
+          let offset = 0;
+          let snapshotCount = 0;
+          let users: User[];
+          do {
+            users = await userRepo.find({
+              where: {
+                isActive: true,
+                isVerified: true,
+                isSuspended: false,
+                isDeleted: false,
+                deletedAt: IsNull(),
+                createdAt: LessThanOrEqual(proposal.votingStartAt),
+              },
+              order: { id: 'ASC' },
+              skip: offset,
+              take: SNAPSHOT_BATCH_SIZE,
+            });
+            const snapshots = users.map((user) =>
+              snapshotRepo.create({
+                proposalId: proposal.id,
+                voterId: user.id,
+                weight: String(user.balances?.XLM ?? 0),
+              }),
+            );
+            if (snapshots.length > 0) {
+              await snapshotRepo.insert(snapshots);
+            }
+            snapshotCount += snapshots.length;
+            offset += users.length;
+          } while (users.length === SNAPSHOT_BATCH_SIZE);
+
+          return snapshotCount;
           const users = await userRepo.find({
             where: {
               isActive: true,

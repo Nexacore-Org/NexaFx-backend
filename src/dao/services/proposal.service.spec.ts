@@ -191,6 +191,94 @@ describe('ProposalService', () => {
     ).resolves.toMatchObject({ weight: 42 });
   });
 
+  it('captures eligible voters in bounded batches after successfully claiming the proposal', async () => {
+    const updateBuilder = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
+    const manager = {
+      createQueryBuilder: jest.fn().mockReturnValue(updateBuilder),
+      getRepository: jest.fn((entity) =>
+        entity === User ? userRepo : snapshotRepo,
+      ),
+    };
+    Object.defineProperty(proposalRepo, 'manager', {
+      value: {
+        transaction: jest.fn(async (callback) => callback(manager)),
+      },
+    });
+
+    const proposal = {
+      id: 'proposal-1',
+      status: ProposalStatus.ACTIVE,
+      votingStartAt: new Date(Date.now() - 30_000),
+    } as Proposal;
+    const firstPage = Array.from({ length: 500 }, (_, index) => ({
+      id: `voter-${index}`,
+      balances: { XLM: index },
+    })) as User[];
+    const secondPage = [{ id: 'voter-500', balances: { XLM: 500 } }] as User[];
+    proposalRepo.find.mockResolvedValue([proposal]);
+    userRepo.find.mockImplementation(async (options) =>
+      options.skip === 0 ? firstPage : secondPage,
+    );
+    snapshotRepo.create.mockImplementation(
+      (value) => value as ProposalBalanceSnapshot,
+    );
+    snapshotRepo.insert.mockResolvedValue({
+      identifiers: [],
+      generatedMaps: [],
+      raw: [],
+    });
+
+    await expect(service.captureDueBalanceSnapshots()).resolves.toBe(501);
+
+    expect(userRepo.find).toHaveBeenCalledTimes(2);
+    expect(userRepo.find).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ skip: 0, take: 500 }),
+    );
+    expect(userRepo.find).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ skip: 500, take: 500 }),
+    );
+    expect(snapshotRepo.insert).toHaveBeenCalledTimes(2);
+    expect(
+      snapshotRepo.insert.mock.calls.map(([rows]) =>
+        Array.isArray(rows) ? rows.length : 1,
+      ),
+    ).toEqual([500, 1]);
+  });
+
+  it('does not load or insert voters if another worker already claimed the proposal', async () => {
+    const updateBuilder = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ affected: 0 }),
+    };
+    const manager = {
+      createQueryBuilder: jest.fn().mockReturnValue(updateBuilder),
+      getRepository: jest.fn(),
+    };
+    Object.defineProperty(proposalRepo, 'manager', {
+      value: {
+        transaction: jest.fn(async (callback) => callback(manager)),
+      },
+    });
+    proposalRepo.find.mockResolvedValue([
+      { id: 'proposal-1', status: ProposalStatus.ACTIVE } as Proposal,
+    ]);
+
+    await expect(service.captureDueBalanceSnapshots()).resolves.toBe(0);
+
+    expect(manager.getRepository).not.toHaveBeenCalled();
+    expect(userRepo.find).not.toHaveBeenCalled();
+    expect(snapshotRepo.insert).not.toHaveBeenCalled();
+  });
+
   it('rejects a vote when no opening snapshot exists despite a live balance', async () => {
     userRepo.findOne.mockResolvedValue({
       id: 'voter-1',

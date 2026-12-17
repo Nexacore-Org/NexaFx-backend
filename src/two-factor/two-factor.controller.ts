@@ -4,11 +4,12 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  MethodNotAllowedException,
   Post,
-  Query,
   Request,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   ApiBearerAuth,
   ApiBody,
@@ -23,6 +24,8 @@ import { TwoFactorStatusDto } from './dto/two-factor-status.dto';
 import { RecoverTwoFactorDto } from './dto/recover-two-factor.dto';
 import { AuthService } from '../auth/auth.service';
 import { Public } from '../auth/decorators/public.decorator';
+import { AllowPartialAuth } from '../auth/decorators/allow-partial-auth.decorator';
+import { BlockDuringImpersonation } from '../common/guards/impersonation-restriction.guard';
 
 @ApiTags('Two Factor')
 @ApiBearerAuth('access-token')
@@ -34,6 +37,7 @@ export class TwoFactorController {
   ) {}
 
   @Post('setup')
+  @BlockDuringImpersonation()
   @ApiOperation({ summary: 'Generate authenticator setup secret and QR code' })
   @ApiResponse({
     status: 201,
@@ -47,6 +51,7 @@ export class TwoFactorController {
   }
 
   @Post('confirm')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Confirm two-factor authentication and generate backup codes',
@@ -73,6 +78,7 @@ export class TwoFactorController {
   }
 
   @Post('disable')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Disable two-factor authentication' })
   @ApiBody({ type: TwoFactorCodeDto })
@@ -98,8 +104,16 @@ export class TwoFactorController {
     return { message: 'Two-factor authentication disabled' };
   }
 
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_TWO_FACTOR_LIMIT ?? 5),
+    },
+  })
   @Post('verify')
   @HttpCode(HttpStatus.OK)
+  // Reachable with a PARTIAL_AUTH token: this is the route that exchanges it.
+  @AllowPartialAuth()
   @ApiOperation({
     summary: 'Verify TOTP and exchange PARTIAL_AUTH for full JWT',
   })
@@ -129,6 +143,12 @@ export class TwoFactorController {
     return this.authService.issueFullAccessToken(req.user.userId);
   }
 
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_TWO_FACTOR_LIMIT ?? 5),
+    },
+  })
   @Post('recover')
   @HttpCode(HttpStatus.OK)
   @Public()
@@ -150,7 +170,7 @@ export class TwoFactorController {
   async recover(
     @Body() dto: RecoverTwoFactorDto,
   ): Promise<{ accessToken: string; expiresIn: number }> {
-    const userId = this.authService.getUserIdFromPartialAuth(
+    const userId = await this.authService.getUserIdFromPartialAuth(
       dto.twoFactorToken,
     );
     await this.twoFactorService.consumeBackupCode(userId, dto.backupCode);
@@ -158,10 +178,26 @@ export class TwoFactorController {
   }
 
   @Get('backup-codes/regenerate')
+  @ApiOperation({ summary: 'Backup-code regeneration requires POST' })
+  regenerateViaGet(): never {
+    throw new MethodNotAllowedException(
+      'Use POST /two-factor/backup-codes/regenerate with a TOTP body',
+    );
+  }
+
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_TWO_FACTOR_LIMIT ?? 5),
+    },
+  })
+  @Post('backup-codes/regenerate')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Regenerate backup codes (requires active TOTP)',
   })
+  @ApiBody({ type: TwoFactorCodeDto })
   @ApiResponse({
     status: 200,
     description: 'New backup codes issued; all old codes are invalidated',
@@ -174,14 +210,14 @@ export class TwoFactorController {
   })
   async regenerate(
     @Request() req: { user: { userId: string } },
-    @Query('totpCode') totpCode: string,
+    @Body() dto: TwoFactorCodeDto,
   ): Promise<{ backupCodes: string[] }> {
-    if (!totpCode) {
+    if (!dto?.totpCode) {
       throw new UnauthorizedException('Invalid two-factor code');
     }
     return this.twoFactorService.regenerateBackupCodes(
       req.user.userId,
-      totpCode,
+      dto.totpCode,
     );
   }
 

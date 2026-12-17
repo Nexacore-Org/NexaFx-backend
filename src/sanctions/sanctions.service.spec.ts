@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { SanctionsService } from './sanctions.service';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { KycScreening, ScreeningStatus } from './entities/kyc-screening.entity';
-import { KycRecord } from '../kyc/entities/kyc.entity';
+import { User } from '../users/user.entity';
 import { OpenSanctionsProvider } from './providers/open-sanctions.provider';
 import { OfacProvider } from './providers/ofac.provider';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
@@ -24,7 +24,7 @@ describe('SanctionsService', () => {
           },
         },
         {
-          provide: getRepositoryToken(KycRecord),
+          provide: getRepositoryToken(User),
           useValue: {
             findOne: jest.fn(),
           },
@@ -53,33 +53,50 @@ describe('SanctionsService', () => {
   });
 
   describe('screenUser', () => {
-    it('should fail-closed (return BLOCKED) if a provider fails', async () => {
-      (service as any).kycRepo.findOne.mockResolvedValue({
-        fullName: 'Test User',
+    it('should fail-closed (return ERROR) if a provider fails', async () => {
+      (service as any).userRepo.findOne.mockResolvedValue({
+        firstName: 'Test',
+        lastName: 'User',
       });
-      (service as any).openSanctions.screen.mockRejectedValue(
-        new Error('Provider timeout'),
-      );
+      (service as any).openSanctions.screen.mockResolvedValue({
+        matches: [],
+        failed: true,
+      });
+      (service as any).ofac.screen.mockResolvedValue({
+        matches: [],
+        failed: false,
+      });
 
       const screening = await service.screenUser('user1');
-      expect(screening.status).toBe(ScreeningStatus.BLOCKED);
+      expect(screening.status).toBe(ScreeningStatus.ERROR);
     });
 
     it('should flag a known-sanctioned test fixture', async () => {
-      (service as any).kycRepo.findOne.mockResolvedValue({
-        fullName: 'Test User',
+      (service as any).userRepo.findOne.mockResolvedValue({
+        firstName: 'Test',
+        lastName: 'User',
       });
-      (service as any).openSanctions.screen.mockResolvedValue([{ score: 99 }]);
+      (service as any).openSanctions.screen.mockResolvedValue({
+        matches: [{ score: 99 }],
+        failed: false,
+      });
       const screening = await service.screenUser('user1');
       expect(screening.status).toBe(ScreeningStatus.BLOCKED);
     });
 
     it('should clear a clean test fixture', async () => {
-      (service as any).kycRepo.findOne.mockResolvedValue({
-        fullName: 'Test User',
+      (service as any).userRepo.findOne.mockResolvedValue({
+        firstName: 'Test',
+        lastName: 'User',
       });
-      (service as any).openSanctions.screen.mockResolvedValue([]);
-      (service as any).ofac.screen.mockResolvedValue([]);
+      (service as any).openSanctions.screen.mockResolvedValue({
+        matches: [],
+        failed: false,
+      });
+      (service as any).ofac.screen.mockResolvedValue({
+        matches: [],
+        failed: false,
+      });
       const screening = await service.screenUser('user1');
       expect(screening.status).toBe(ScreeningStatus.CLEAR);
     });

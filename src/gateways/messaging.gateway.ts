@@ -22,7 +22,9 @@ interface ConnectedUser {
   },
 })
 @UseGuards(WsJwtGuard)
-export class MessagingGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
+export class MessagingGateway
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+{
   @WebSocketServer()
   server: Server;
 
@@ -33,13 +35,18 @@ export class MessagingGateway implements OnGatewayInit, OnGatewayConnection, OnG
     this.logger.log('MessagingGateway initialized');
   }
 
-  handleConnection(client: Socket) {
+  async handleConnection(client: Socket) {
     const payload = client.data.user as { userId?: string } | undefined;
     const userId = payload?.userId;
     if (userId) {
-      client.join(`user:${userId}`);
-      this.connectedUsers.set(userId, { socketId: client.id, lastSeen: new Date() });
-      this.logger.debug(`User ${userId} connected to messaging (socket: ${client.id})`);
+      await client.join(`user:${userId}`);
+      this.connectedUsers.set(userId, {
+        socketId: client.id,
+        lastSeen: new Date(),
+      });
+      this.logger.debug(
+        `User ${userId} connected to messaging (socket: ${client.id})`,
+      );
     }
   }
 

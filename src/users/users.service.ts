@@ -20,7 +20,10 @@ import { UserQueryDto } from '../admin/dto/user-query.dto';
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { WalletBalanceResult } from '../blockchain/stellar/stellar.types';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
-import { RateLimitConfig } from './rate-limit-config.entity';
+import {
+  RateLimitConfig,
+  DEFAULT_RATE_LIMIT_PER_MINUTE,
+} from './rate-limit-config.entity';
 import { ThrottlerStorageService } from '@nestjs/throttler';
 import { NotificationPreferenceService } from '../notifications/services/notification-preference.service';
 import { RedisService } from '../common/services/redis.service';
@@ -86,6 +89,21 @@ export class UsersService {
     await this.userRepository.update(userId, updateData);
   }
 
+  async bumpTokenVersion(
+    userId: string,
+    updateData: Partial<User> = {},
+  ): Promise<void> {
+    await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({
+        ...updateData,
+        tokenVersion: () => 'COALESCE("tokenVersion", 0) + 1',
+      })
+      .where('id = :userId', { userId })
+      .execute();
+  }
+
   async createUser(params: {
     email: string;
     password?: string;
@@ -100,9 +118,7 @@ export class UsersService {
     consentGdpr?: boolean;
     consentGdprAt?: Date;
     consentGdprVersion?: string;
-  }): Promise<
-    Omit<User, 'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret'>
-  > {
+  }): Promise<ProfileResponseDto> {
     const normalizedEmail = params.email.toLowerCase().trim();
 
     const existingUser = await this.findByEmail(normalizedEmail);
@@ -126,7 +142,6 @@ export class UsersService {
     const user = this.userRepository.create({
       email: normalizedEmail,
       password: hashedPassword,
-      passwordHash: hashedPassword ?? undefined,
       firstName: params.firstName || null,
       lastName: params.lastName || null,
       phone: params.phone || null,
@@ -144,13 +159,87 @@ export class UsersService {
     await this.notificationPreferenceService.createDefaults(savedUser.id);
     await this.redisService.del('admin_stats');
 
-    const {
-      password: _,
-      walletSecretKeyEncrypted: __,
-      twoFactorSecret: ___,
-      ...userWithoutSecrets
-    } = savedUser;
-    return userWithoutSecrets;
+    return ProfileResponseDto.fromUser(savedUser);
+  }
+
+  /**
+   * Increments the failed-attempt counter in the database.
+   *
+   * Read-modify-write on the loaded entity meant N parallel guesses all wrote
+   * the same value and the lockout could be side-stepped by concurrency.
+   * @QueryBuilder...RETURNING keeps the increment atomic and gives back the
+   * value that was stored.
+   */
+  async incrementFailedLoginAttempts(
+    userId: string,
+    maxAttempts: number,
+    lockoutMinutes: number,
+  ): Promise<number> {
+    const result = await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({ failedLoginAttempts: () => '"failedLoginAttempts" + 1' })
+      .where('id = :userId', { userId })
+      .returning('"failedLoginAttempts"')
+      .execute();
+
+    const attempts = Number(result?.raw?.[0]?.failedLoginAttempts ?? 0);
+
+    if (attempts >= maxAttempts) {
+      const lockedUntil = new Date(Date.now() + lockoutMinutes * 60_000);
+      await this.userRepository.update(userId, {
+        failedLoginAttempts: 0,
+        lockedUntil,
+      });
+      return 0;
+    }
+
+    return attempts;
+  }
+
+  async incrementTwoFactorFailedAttempts(
+    userId: string,
+    maxAttempts: number,
+    lockoutMinutes: number,
+  ): Promise<number> {
+    const result = await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({ twoFactorFailedAttempts: () => '"twoFactorFailedAttempts" + 1' })
+      .where('id = :userId', { userId })
+      .returning('"twoFactorFailedAttempts"')
+      .execute();
+
+    const attempts = Number(result?.raw?.[0]?.twoFactorFailedAttempts ?? 0);
+
+    if (attempts >= maxAttempts) {
+      await this.userRepository.update(userId, {
+        twoFactorFailedAttempts: 0,
+        twoFactorLockedUntil: new Date(Date.now() + lockoutMinutes * 60_000),
+      });
+    }
+
+    return attempts;
+  }
+
+  async acceptTotpStep(userId: string, step: number): Promise<boolean> {
+    const result = await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({ lastTotpStep: step })
+      .where('id = :userId', { userId })
+      .andWhere('("lastTotpStep" IS NULL OR "lastTotpStep" < :step)', { step })
+      .execute();
+
+    return (result.affected ?? 0) > 0;
+  }
+
+  /** Clears the lockout state after a completed login. */
+  async clearFailedLoginAttempts(userId: string): Promise<void> {
+    await this.userRepository.update(userId, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
   }
 
   async updatePassword(userId: string, newPassword: string): Promise<void> {
@@ -164,7 +253,6 @@ export class UsersService {
 
     await this.userRepository.update(userId, {
       password: hashedPassword,
-      passwordHash: hashedPassword,
     });
   }
 
@@ -209,7 +297,7 @@ export class UsersService {
       throw new NotFoundException('User not found');
     }
 
-    return this.excludeSecrets(user);
+    return ProfileResponseDto.fromUser(user);
   }
 
   async getWalletBalances(
@@ -300,7 +388,7 @@ export class UsersService {
     failed: number;
   }> {
     const users = await this.userRepository.find({
-      select: ['id', 'walletPublicKey', 'balances'],
+      select: ['id', 'walletPublicKey'],
     });
 
     let updated = 0;
@@ -312,8 +400,10 @@ export class UsersService {
           user.walletPublicKey,
         );
         const snapshot = this.toSnapshotBalances(liveBalances);
+        // The snapshot goes to its own column. users.balances is the custodial
+        // ledger and must never be overwritten by on-chain data.
         await this.userRepository.update(user.id, {
-          balances: snapshot,
+          onChainBalances: snapshot,
           balanceLastSyncedAt: new Date(),
         });
         updated += 1;
@@ -364,13 +454,6 @@ export class UsersService {
     }
   }
 
-  private excludeSecrets(user: User): ProfileResponseDto {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, walletSecretKeyEncrypted, twoFactorSecret, ...profile } =
-      user;
-    return profile;
-  }
-
   async updateProfile(
     userId: string,
     updateProfileDto: UpdateProfileDto,
@@ -399,7 +482,7 @@ export class UsersService {
     }
 
     const updatedUser = await this.findById(userId);
-    return this.excludeSecrets(updatedUser!);
+    return ProfileResponseDto.fromUser(updatedUser!);
   }
 
   async deleteProfile(userId: string): Promise<void> {
@@ -452,7 +535,7 @@ export class UsersService {
     const [users, total] = await queryBuilder.getManyAndCount();
 
     return {
-      data: users.map((user) => this.excludeSecrets(user)),
+      data: users.map((user) => ProfileResponseDto.fromUser(user)),
       total,
       page,
       limit,
@@ -563,7 +646,8 @@ export class UsersService {
     });
 
     const isUnlimited = !config || config.limitPerMinute === null;
-    const limitPerMinute = config?.limitPerMinute ?? 60; // fallback if no config
+    const limitPerMinute =
+      config?.limitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE;
 
     // Get current usage from throttler storage
     // The key is constructed as 'user:${userId}' based on PlanThrottlerGuard's generateKey override

@@ -211,7 +211,7 @@ export class RateAlertsService {
 
     await this.notificationsService.dispatch(
       alert.userId,
-      NotificationType.RATE_ALERT,
+      NotificationType.RATE_ALERT_TRIGGERED,
       'Rate Alert Triggered',
       `${alert.fromCurrency}/${alert.toCurrency} is now ${currentRateNum}. Your ${alert.condition} ${alert.targetRate} alert was triggered.`,
       {
@@ -225,14 +225,18 @@ export class RateAlertsService {
       },
     );
 
-    await this.activityFeedService.append(
-      alert.userId,
-      ActivityFeedType.RATE_ALERT_TRIGGER,
-      alert.id,
-      'RateAlert',
-    ).catch((err) =>
-      this.logger.error(`Failed to append rate alert trigger activity: ${err.message}`),
-    );
+    await this.activityFeedService
+      .append(
+        alert.userId,
+        ActivityFeedType.RATE_ALERT_TRIGGER,
+        alert.id,
+        'RateAlert',
+      )
+      .catch((err) =>
+        this.logger.error(
+          `Failed to append rate alert trigger activity: ${err.message}`,
+        ),
+      );
 
     // Atomically deactivate only if still active, preventing a double-trigger
     // when multiple scheduler instances evaluate the same alert concurrently.
@@ -288,7 +292,51 @@ export class RateAlertsService {
 
     return recurringAlerts.length;
   }
+// src/rate-alerts/rate-alerts.service.ts
+// (Locate and update the triggerAlert method roughly as follows:)
 
+async triggerAlert(alertId: string, currentRate: number): Promise<boolean> {
+  // 1. Perform the atomic claim FIRST using a conditional update
+  const updateResult = await this.rateAlertRepository.update(
+    { id: alertId, isActive: true }, // Ensures it hasn't already been triggered in this window
+    { isActive: false, lastTriggeredAt: new Date() }
+  );
+
+  // If affected is 0, another scheduler instance already claimed and triggered this alert
+  if (!updateResult.affected || updateResult.affected === 0) {
+    return false;
+  }
+
+  // 2. Only proceed with notifications, feed items, audit logs, and webhooks AFTER a successful claim
+  try {
+    const alert = await this.rateAlertRepository.findOne({ where: { id: alertId } });
+    if (!alert) return false;
+
+    // Dispatch notification
+    await this.notificationsService.dispatch({
+      recipientId: alert.userId,
+      channel: alert.notificationChannel || 'EMAIL',
+      payload: {
+        title: 'Rate Alert Triggered',
+        message: `Your rate alert for ${alert.currencyPair} has been triggered at rate ${currentRate}`,
+      },
+    });
+
+    // Append unified activity feed
+    await this.activityFeedService.append({
+      userId: alert.userId,
+      type: 'RATE_ALERT',
+      title: 'Rate Alert Triggered',
+      description: `Target rate reached for ${alert.currencyPair}`,
+    });
+
+    return true;
+  } catch (error) {
+    this.logger.error(`Failed to dispatch notifications for rate alert ${alertId}: ${error.message}`);
+    // Optional: rollback or handle failure state if required by business logic
+    throw error;
+  }
+}
   private toResponseDto(alert: RateAlert): RateAlertResponseDto {
     return {
       id: alert.id,

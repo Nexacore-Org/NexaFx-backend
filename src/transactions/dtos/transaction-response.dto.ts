@@ -68,30 +68,42 @@ export class TransactionResponseDto {
   counterpartyMemo: string | null;
 
   /** User-defined tags for grouping and filtering. */
-  @ApiPropertyOptional({ nullable: true, type: [String], example: ['rent', 'october'] })
+  @ApiPropertyOptional({
+    nullable: true,
+    type: [String],
+    example: ['rent', 'october'],
+  })
   tags: string[] | null;
 
   @ApiPropertyOptional({ nullable: true, example: 95 })
-  confidenceScore: number | null;
+  confidenceScore?: number | null;
 
   @ApiPropertyOptional({ nullable: true, example: 10 })
-  expectedCompletionSeconds: number | null;
+  expectedCompletionSeconds?: number | null;
 
   @ApiPropertyOptional({
     nullable: true,
     example: 'Expected to complete in under 10 seconds',
   })
-  expectedCompletionLabel: string | null;
+  expectedCompletionLabel?: string | null;
 
   @ApiPropertyOptional({ nullable: true, example: 'HIGH' })
-  confidenceLabel: string | null;
+  confidenceLabel?: string | null;
 }
 
 export class DepositResponseDto extends TransactionResponseDto {
   @ApiProperty({
     example: 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOUJ3UHMNGUAO7UP',
+    description: 'Stellar account to which the requested deposit should be sent.',
   })
-  sourceAddress: string;
+  depositAddress: string;
+
+  @ApiProperty({
+    example: '1a2b3c4d5e6f708192a3b4c5d6e7f809',
+    description: 'Unique Stellar memo required to match and credit the deposit.',
+    maxLength: 28,
+  })
+  depositMemo: string;
 }
 
 export class WithdrawalResponseDto extends TransactionResponseDto {

@@ -21,6 +21,7 @@ import PDFDocument from 'pdfkit';
 import { ConfigService } from '@nestjs/config';
 import Mailgun from 'mailgun.js';
 import FormData from 'form-data';
+import { sanitizeSpreadsheetCell } from '../common/utils/csv.util';
 
 @Injectable()
 export class ReceiptsService {
@@ -532,9 +533,9 @@ If you have any questions about this transaction, please contact our support tea
         status: tx.status,
         txHash: tx.txHash,
         fee: tx.feeAmount,
-        counterpartyMemo: tx.counterpartyMemo ?? '',
-        userNote: tx.userNote ?? '',
-        tags: (tx.tags ?? []).join(', '),
+        counterpartyMemo: this.sanitizeSpreadsheetCell(tx.counterpartyMemo ?? ''),
+        userNote: this.sanitizeSpreadsheetCell(tx.userNote ?? ''),
+        tags: this.sanitizeSpreadsheetCell((tx.tags ?? []).join(', ')),
         createdAt: tx.createdAt.toISOString(),
       });
     });
@@ -596,9 +597,9 @@ If you have any questions about this transaction, please contact our support tea
         status: tx.status,
         txHash: tx.txHash,
         fee: tx.feeAmount,
-        counterpartyMemo: tx.counterpartyMemo ?? '',
-        userNote: tx.userNote ?? '',
-        tags: (tx.tags ?? []).join(', '),
+        counterpartyMemo: this.sanitizeSpreadsheetCell(tx.counterpartyMemo ?? ''),
+        userNote: this.sanitizeSpreadsheetCell(tx.userNote ?? ''),
+        tags: this.sanitizeSpreadsheetCell((tx.tags ?? []).join(', ')),
         createdAt: tx.createdAt.toISOString(),
       });
     });
@@ -612,5 +613,8 @@ If you have any questions about this transaction, please contact our support tea
     );
     await workbook.xlsx.write(res);
     res.end();
+  }
+  public sanitizeSpreadsheetCell(value: any): any {
+    return sanitizeSpreadsheetCell(value);
   }
 }

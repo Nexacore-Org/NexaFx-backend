@@ -11,6 +11,9 @@ import {
   UseInterceptors,
   UploadedFile,
   Version,
+  NotFoundException,
+  Param,
+  Res,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -31,6 +34,9 @@ import {
   UpdateNotificationPreferencesDto,
 } from './dto';
 import { DataExportService } from './services/data-export.service';
+import { BlockDuringImpersonation } from '../common/guards/impersonation-restriction.guard';
+import * as path from 'path';
+import type { Response } from 'express';
 import { AccountDeletionService } from './services/account-deletion.service';
 import { TransactionLimitService } from '../transactions/services/transaction-limit.service';
 
@@ -64,6 +70,7 @@ export class UsersController {
   }
 
   @Post('me/data-export')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({ summary: 'Request data export (GDPR Article 15)' })
   @ApiResponse({
@@ -90,6 +97,7 @@ export class UsersController {
   }
 
   @Post('me/data-export/retry')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({ summary: 'Retry a failed data export request' })
   @ApiResponse({ status: 202, description: 'Data export retry accepted' })
@@ -113,9 +121,42 @@ export class UsersController {
     return { requests };
   }
 
+  @Get('me/data-export/:requestId/download')
+  @BlockDuringImpersonation()
+  @ApiOperation({ summary: 'Download a completed data export archive' })
+  @ApiResponse({ status: 200, description: 'ZIP archive stream' })
+  @ApiResponse({ status: 404, description: 'Unknown, incomplete or expired export' })
+  async downloadDataExport(
+    @Request() req: { user: { userId: string } },
+    @Param('requestId') requestId: string,
+    @Res() res: Response,
+  ): Promise<void> {
+    // The stored downloadUrl pointed at a route that did not exist.
+    const zipPath = await this.dataExportService.getExportFilePath(
+      requestId,
+      req.user.userId,
+    );
+
+    if (!zipPath) {
+      throw new NotFoundException('Export not found or expired');
+    }
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${path.basename(zipPath)}"`,
+    );
+    res.sendFile(zipPath);
+  }
+
   @Post('me/delete-account')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.ACCEPTED)
-  @ApiOperation({ summary: 'Request account deletion (GDPR Article 17)' })
+  @ApiOperation({
+    summary: 'Request account deletion (GDPR Article 17)',
+    description:
+      'Canonical deletion flow. DELETE /users/me and the deprecated DELETE /users/profile create the same AccountDeletionService request: PII is anonymized immediately and the account is hard-deleted after 30 days.',
+  })
   @ApiResponse({
     status: 202,
     description: 'Account deletion request accepted and is being processed',
@@ -137,8 +178,14 @@ export class UsersController {
   }
 
   @Delete('profile')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.ACCEPTED)
-  @ApiOperation({ summary: 'Delete current user account' })
+  @ApiOperation({
+    summary: 'Delete current user account (deprecated)',
+    description:
+      'Deprecated alias of POST /users/me/delete-account. All deletion routes create a GDPR deletion request processed by AccountDeletionService: PII is anonymized immediately and the account is hard-deleted after 30 days.',
+    deprecated: true,
+  })
   @ApiResponse({
     status: 202,
     description: 'Account deletion request accepted and is being processed',
@@ -148,13 +195,14 @@ export class UsersController {
     description: 'Unauthorized - Invalid or missing JWT token',
   })
   @ApiResponse({ status: 404, description: 'User not found' })
-  async deleteProfile(
-    @Request() req: { user: { userId: string } },
-  ): Promise<{ message: string }> {
-    await this.usersService.deleteProfile(req.user.userId);
+  async deleteProfile(@Request() req: { user: { userId: string } }) {
+    const dataRequest =
+      await this.accountDeletionService.requestAccountDeletion(req.user.userId);
     return {
       message:
-        'Account deletion request accepted. Your PII has been marked for anonymization.',
+        'Account deletion request accepted. Your PII will be anonymized and your account will be inaccessible.',
+      requestId: dataRequest.id,
+      hardDeleteInDays: 30,
     };
   }
 
@@ -214,9 +262,7 @@ export class UsersController {
   @Version('2')
   @Get('me')
   @ApiOperation({ summary: 'Get current user profile (v2)' })
-  async getProfileV2(
-    @Request() req: { user: { userId: string } },
-  ) {
+  async getProfileV2(@Request() req: { user: { userId: string } }) {
     const profile = await this.usersService.getProfile(req.user.userId);
     return {
       ...profile,
@@ -232,7 +278,10 @@ export class UsersController {
     @Request() req: { user: { userId: string } },
     @Body() updateProfileDto: UpdateProfileDto,
   ) {
-    const profile = await this.usersService.updateProfile(req.user.userId, updateProfileDto);
+    const profile = await this.usersService.updateProfile(
+      req.user.userId,
+      updateProfileDto,
+    );
     return {
       ...profile,
       isRtl: profile.preferredLanguage === 'ar',
@@ -240,6 +289,7 @@ export class UsersController {
   }
 
   @Post('device-token')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Register a device token for push notifications' })
   @ApiBody({ type: DeviceTokenDto })
@@ -256,6 +306,7 @@ export class UsersController {
   }
 
   @Delete('device-token')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Remove a device token for push notifications' })
   @ApiBody({ type: DeviceTokenDto })
@@ -282,10 +333,14 @@ export class UsersController {
     @Request() req: { user: { userId: string } },
     @Body() dto: UpdateNotificationPreferencesDto,
   ) {
-    return this.usersService.updateNotificationPreferences(req.user.userId, dto);
+    return this.usersService.updateNotificationPreferences(
+      req.user.userId,
+      dto,
+    );
   }
 
   @Patch('me/fcm-token')
+  @BlockDuringImpersonation()
   @ApiOperation({ summary: 'Update FCM token' })
   @ApiBody({
     schema: {
@@ -370,21 +425,30 @@ export class UsersController {
   }
 
   @Delete('me')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Soft delete current user account' })
+  @BlockDuringImpersonation()
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Delete current user account',
+    description:
+      'Alias of POST /users/me/delete-account. Creates a single AccountDeletionService request that anonymizes PII immediately and hard-deletes the account after 30 days.',
+  })
   @ApiResponse({
-    status: 200,
-    description: 'User account soft deleted successfully',
+    status: 202,
+    description: 'Account deletion request accepted and is being processed',
   })
   @ApiResponse({
     status: 401,
     description: 'Unauthorized - Invalid or missing JWT token',
   })
-  async deleteMe(
-    @Request() req: { user: { userId: string } },
-  ): Promise<{ message: string }> {
-    await this.usersService.softDelete(req.user.userId);
-    return { message: 'User account has been deactivated' };
+  async deleteMe(@Request() req: { user: { userId: string } }) {
+    const dataRequest =
+      await this.accountDeletionService.requestAccountDeletion(req.user.userId);
+    return {
+      message:
+        'Account deletion request accepted. Your PII will be anonymized and your account will be inaccessible.',
+      requestId: dataRequest.id,
+      hardDeleteInDays: 30,
+    };
   }
 }
 
@@ -412,4 +476,3 @@ export class UsersV2Controller {
     return profile;
   }
 }
-

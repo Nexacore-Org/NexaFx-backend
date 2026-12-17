@@ -1,12 +1,15 @@
 import {
+  IsInt,
   IsNumber,
   IsPositive,
   IsIn,
+  Max,
   Min,
   IsOptional,
   IsString,
   IsUUID,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class ApplyLoanDto {
@@ -33,9 +36,14 @@ export class AdminApproveLoanDto {
   @IsPositive()
   approvedAmount: number;
 
-  @ApiProperty({ example: 5.0, description: 'Annual interest rate percent' })
+  @ApiProperty({
+    example: 5.0,
+    description: 'Annual interest rate percent',
+    maximum: 999.9999,
+  })
   @IsNumber()
   @Min(0)
+  @Max(999.9999)
   interestRatePercent: number;
 }
 
@@ -49,13 +57,16 @@ export class AdminRejectLoanDto {
 export class LoanQueryDto {
   @ApiPropertyOptional({ example: 1 })
   @IsOptional()
-  @IsNumber()
+  @Type(() => Number)
+  @IsInt()
   @Min(1)
   page?: number;
 
   @ApiPropertyOptional({ example: 20 })
   @IsOptional()
-  @IsNumber()
+  @Type(() => Number)
+  @IsInt()
   @Min(1)
+  @Max(100)
   limit?: number;
 }

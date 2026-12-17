@@ -18,16 +18,26 @@ import { ImpersonationController } from './impersonation/impersonation.controlle
 import { ImpersonationService } from './impersonation/impersonation.service';
 import { JwtModule } from '@nestjs/jwt';
 import { UsersModule } from '../users/users.module';
+import { TransactionsModule } from '../transactions/transaction.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([User, Transaction, DataRequest, KycRecord, RateAlert, AuditLog, MigrationSnapshot]),
+    TypeOrmModule.forFeature([
+      User,
+      Transaction,
+      DataRequest,
+      KycRecord,
+      RateAlert,
+      AuditLog,
+      MigrationSnapshot,
+    ]),
     AuditLogsModule,
     ReportsModule,
     TransactionLimitsModule,
     KycModule,
     JwtModule,
     UsersModule,
+    TransactionsModule,
   ],
   controllers: [AdminController, ImpersonationController],
   providers: [AdminService, BackupManifestService, ImpersonationService],

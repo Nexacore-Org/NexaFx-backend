@@ -10,6 +10,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { EncryptionService } from '../common/services/encryption.service';
+import { NotificationType } from '../notifications/enum/notificationType.enum';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
 import { WalletsService } from '../wallets/wallets.service';
@@ -33,20 +34,37 @@ export class EscrowService {
     private readonly dataSource: DataSource,
   ) {}
 
-  async createEscrow(
-    userId: string,
-    dto: CreateEscrowDto,
-  ): Promise<Escrow> {
+  async createEscrow(userId: string, dto: CreateEscrowDto): Promise<Escrow> {
+    if (!Number.isFinite(dto.amount) || dto.amount <= 0) {
+      throw new BadRequestException('Escrow amount must be greater than zero');
+    }
+    if (Number(dto.amount.toFixed(7)) !== dto.amount) {
+      throw new BadRequestException(
+        'Escrow amount cannot have more than 7 decimal places',
+      );
+    }
+    if (dto.currency?.toUpperCase() !== 'XLM') {
+      throw new BadRequestException(
+        'Escrows currently support XLM currency only',
+      );
+    }
+    if (dto.autoReleaseAt && Number.isNaN(Date.parse(dto.autoReleaseAt))) {
+      throw new BadRequestException('autoReleaseAt must be a valid date');
+    }
+
     const recipient = await this.usersService.findByEmail(dto.recipientEmail);
     if (!recipient) {
       throw new NotFoundException('Recipient not found');
+    }
+    if (recipient.id === userId) {
+      throw new BadRequestException('Cannot create an escrow with yourself');
     }
 
     const escrow = this.escrowRepository.create({
       senderId: userId,
       recipientId: recipient.id,
       amount: dto.amount.toFixed(8),
-      currency: dto.currency,
+      currency: 'XLM',
       title: dto.title,
       description: dto.description,
       releaseCondition: dto.releaseCondition,
@@ -77,33 +95,28 @@ export class EscrowService {
       if (escrow.status !== EscrowStatus.PENDING) {
         throw new BadRequestException('Escrow is not pending funding');
       }
+      this.assertEscrowCurrency(escrow);
 
       const sender = await this.usersService.findById(userId);
       if (!sender) {
         throw new NotFoundException('Sender not found');
       }
 
-      const currentBalance = parseFloat(sender.balances?.[escrow.currency]?.toString() ?? '0');
+      const currentBalance = parseFloat(
+        sender.balances?.[escrow.currency]?.toString() ?? '0',
+      );
       const amount = parseFloat(escrow.amount);
       if (currentBalance < amount) {
         throw new BadRequestException('Insufficient balance');
       }
-
-      await this.usersService.updateByUserId(userId, {
-        balances: {
-          ...sender.balances,
-          [escrow.currency]: currentBalance - amount,
-        },
-      });
 
       const keypair = await this.stellarService.generateWallet(userId, {
         source: 'escrow.fund',
       });
       const encrypted = this.encryptionService.encrypt(keypair.secretKey);
 
-      const signerSecret = await this.walletsService.resolveWalletForTransaction(
-        userId,
-      );
+      const signerSecret =
+        await this.walletsService.resolveWalletForTransaction(userId);
       if (!signerSecret.encryptedSecretKey) {
         throw new BadRequestException('Sender wallet cannot sign transactions');
       }
@@ -112,14 +125,19 @@ export class EscrowService {
         signerSecret.encryptedSecretKey,
       );
 
-      const result = await this.stellarService.sendPayment({
-        sourcePublicKey: await this.getUserSourcePublicKey(userId),
-        destination: keypair.publicKey,
-        asset: 'XLM',
-        amount: escrow.amount,
+      const result = await this.stellarService.createEscrowAccount({
         secretKey,
+        destination: keypair.publicKey,
+        amount: escrow.amount,
         memo: `ESCROW-FUND-${escrow.id}`,
         userId,
+      });
+
+      await this.usersService.updateByUserId(userId, {
+        balances: {
+          ...sender.balances,
+          [escrow.currency]: currentBalance - amount,
+        },
       });
 
       escrow.status = EscrowStatus.FUNDED;
@@ -168,6 +186,19 @@ export class EscrowService {
       ) {
         throw new BadRequestException('Escrow is not funded');
       }
+      if (!force) {
+        if (!escrow.fundedAt) {
+          throw new BadRequestException('Escrow funding time is unavailable');
+        }
+        const releaseAvailableAt = new Date(
+          escrow.fundedAt.getTime() + escrow.disputeWindowHours * 60 * 60 * 1000,
+        );
+        if (new Date() < releaseAvailableAt) {
+          throw new BadRequestException(
+            'Escrow cannot be released before the dispute window closes',
+          );
+        }
+      }
 
       const recipient = await this.usersService.findById(escrow.recipientId);
       if (!recipient) {
@@ -176,13 +207,16 @@ export class EscrowService {
 
       const escrowSecret = await this.getEscrowSecret(escrow);
       const receiverPublicKey = await this.getUserSourcePublicKey(recipient.id);
+      this.assertEscrowCurrency(escrow);
+      const senderPublicKey = await this.getUserSourcePublicKey(
+        escrow.senderId,
+      );
 
-      const result = await this.stellarService.sendPayment({
-        sourcePublicKey: escrow.stellarEscrowPublicKey!,
+      const result = await this.stellarService.closeEscrowAccount({
         destination: receiverPublicKey,
-        asset: 'XLM',
         amount: escrow.amount,
         secretKey: escrowSecret,
+        reserveDestination: senderPublicKey,
         memo: `ESCROW-RELEASE-${escrow.id}`,
         userId: escrow.senderId,
       });
@@ -192,13 +226,17 @@ export class EscrowService {
       escrow.releasedAt = new Date();
 
       await manager.save(escrow);
-      await this.updateUserBalance(recipient.id, escrow.currency, parseFloat(escrow.amount));
+      await this.updateUserBalance(
+        recipient.id,
+        escrow.currency,
+        parseFloat(escrow.amount),
+      );
       await this.sendStatusNotification(escrow, 'Escrow released');
       return escrow;
     });
   }
 
-  async refundEscrow(userId: string, escrowId: string): Promise<Escrow> {
+  async adminRefundEscrow(escrowId: string): Promise<Escrow> {
     return this.dataSource.transaction(async (manager) => {
       const escrow = await manager.findOne(Escrow, {
         where: { id: escrowId },
@@ -208,22 +246,25 @@ export class EscrowService {
       if (!escrow) {
         throw new NotFoundException('Escrow not found');
       }
-      if (escrow.status !== EscrowStatus.FUNDED && escrow.status !== EscrowStatus.DISPUTED) {
+      if (
+        escrow.status !== EscrowStatus.FUNDED &&
+        escrow.status !== EscrowStatus.DISPUTED
+      ) {
         throw new BadRequestException('Escrow cannot be refunded');
-      }
-      if (escrow.senderId !== userId && escrow.recipientId !== userId) {
-        throw new ForbiddenException('Only sender, recipient, or admin can refund escrow');
       }
 
       const escrowSecret = await this.getEscrowSecret(escrow);
-      const senderPublicKey = await this.getUserSourcePublicKey(escrow.senderId);
+      const senderPublicKey = await this.getUserSourcePublicKey(
+        escrow.senderId,
+      );
 
-      const result = await this.stellarService.sendPayment({
+      this.assertEscrowCurrency(escrow);
+      const result = await this.stellarService.closeEscrowAccount({
         sourcePublicKey: escrow.stellarEscrowPublicKey!,
         destination: senderPublicKey,
-        asset: 'XLM',
         amount: escrow.amount,
         secretKey: escrowSecret,
+        reserveDestination: senderPublicKey,
         memo: `ESCROW-REFUND-${escrow.id}`,
         userId: escrow.senderId,
       });
@@ -232,35 +273,62 @@ export class EscrowService {
       escrow.refundTxHash = result.hash;
 
       await manager.save(escrow);
-      await this.updateUserBalance(escrow.senderId, escrow.currency, parseFloat(escrow.amount));
+      await this.updateUserBalance(
+        escrow.senderId,
+        escrow.currency,
+        parseFloat(escrow.amount),
+      );
       await this.sendStatusNotification(escrow, 'Escrow refunded');
       return escrow;
     });
   }
 
   async disputeEscrow(userId: string, escrowId: string): Promise<Escrow> {
-    const escrow = await this.escrowRepository.findOne({ where: { id: escrowId } });
-    if (!escrow) {
-      throw new NotFoundException('Escrow not found');
-    }
-    if (escrow.status !== EscrowStatus.FUNDED) {
-      throw new BadRequestException('Only funded escrow can be disputed');
-    }
-    if (escrow.senderId !== userId && escrow.recipientId !== userId) {
-      throw new ForbiddenException('Only sender or recipient can dispute escrow');
-    }
+    const saved = await this.dataSource.transaction(async (manager) => {
+      const escrow = await manager.findOne(Escrow, {
+        where: { id: escrowId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!escrow) {
+        throw new NotFoundException('Escrow not found');
+      }
+      if (escrow.status !== EscrowStatus.FUNDED) {
+        throw new BadRequestException('Only funded escrow can be disputed');
+      }
+      if (escrow.senderId !== userId && escrow.recipientId !== userId) {
+        throw new ForbiddenException(
+          'Only sender or recipient can dispute escrow',
+        );
+      }
+      if (!escrow.fundedAt) {
+        throw new BadRequestException('Escrow funding time is unavailable');
+      }
+      const disputeWindowExpiresAt = new Date(
+        escrow.fundedAt.getTime() +
+          escrow.disputeWindowHours * 60 * 60 * 1000,
+      );
+      if (new Date() >= disputeWindowExpiresAt) {
+        throw new BadRequestException('The escrow dispute window has closed');
+      }
 
-    escrow.status = EscrowStatus.DISPUTED;
-    const saved = await this.escrowRepository.save(escrow);
+      escrow.status = EscrowStatus.DISPUTED;
+      return manager.save(escrow);
+    });
     await this.sendStatusNotification(saved, 'Escrow disputed');
     return saved;
   }
 
-  async findUserEscrows(userId: string, query: EscrowQueryDto): Promise<Escrow[]> {
+  async findUserEscrows(
+    userId: string,
+    query: EscrowQueryDto,
+  ): Promise<Escrow[]> {
     const where: any = [{ senderId: userId }, { recipientId: userId }];
     if (query.status) {
       return this.escrowRepository.find({
-        where: [{ senderId: userId, status: query.status }, { recipientId: userId, status: query.status }],
+        where: [
+          { senderId: userId, status: query.status },
+          { recipientId: userId, status: query.status },
+        ],
         order: { createdAt: 'DESC' },
       });
     }
@@ -271,7 +339,9 @@ export class EscrowService {
   }
 
   async findOne(userId: string, escrowId: string): Promise<Escrow> {
-    const escrow = await this.escrowRepository.findOne({ where: { id: escrowId } });
+    const escrow = await this.escrowRepository.findOne({
+      where: { id: escrowId },
+    });
     if (!escrow) {
       throw new NotFoundException('Escrow not found');
     }
@@ -297,7 +367,7 @@ export class EscrowService {
     if (dto.outcome === 'release') {
       return this.releaseEscrow(escrow.senderId, id, true);
     }
-    return this.refundEscrow(escrow.senderId, id);
+    return this.adminRefundEscrow(id);
   }
 
   @Cron(CronExpression.EVERY_5_MINUTES)
@@ -316,17 +386,37 @@ export class EscrowService {
       try {
         await this.releaseEscrow(escrow.senderId, escrow.id);
       } catch (error) {
-        this.logger.warn(`Failed to auto-release escrow ${escrow.id}: ${error}`);
+        this.logger.warn(
+          `Failed to auto-release escrow ${escrow.id}: ${error}`,
+        );
       }
     }
   }
 
-  private async sendStatusNotification(escrow: Escrow, message: string): Promise<void> {
+  private getNotificationType(status: EscrowStatus): NotificationType {
+    switch (status) {
+      case EscrowStatus.FUNDED:
+        return NotificationType.ESCROW_FUNDED;
+      case EscrowStatus.RELEASED:
+      case EscrowStatus.RESOLVED:
+        return NotificationType.ESCROW_RELEASED;
+      case EscrowStatus.DISPUTED:
+        return NotificationType.ESCROW_DISPUTED;
+      default:
+        return NotificationType.TRANSACTION;
+    }
+  }
+
+  private async sendStatusNotification(
+    escrow: Escrow,
+    message: string,
+  ): Promise<void> {
+    const type = this.getNotificationType(escrow.status);
     const metadata = { escrowId: escrow.id, status: escrow.status };
     await Promise.all([
       this.notificationsService.create({
         userId: escrow.senderId,
-        type: 1 as any,
+        type,
         title: 'Escrow Update',
         message,
         metadata,
@@ -334,7 +424,7 @@ export class EscrowService {
       }),
       this.notificationsService.create({
         userId: escrow.recipientId,
-        type: 1 as any,
+        type,
         title: 'Escrow Update',
         message,
         metadata,
@@ -343,14 +433,28 @@ export class EscrowService {
     ]).catch((err) => this.logger.warn('Notification send failed', err));
   }
 
-  private async updateUserBalance(userId: string, currency: string, amount: number): Promise<void> {
+  private async updateUserBalance(
+    userId: string,
+    currency: string,
+    amount: number,
+  ): Promise<void> {
     const user = await this.usersService.findById(userId);
     if (!user) {
       throw new NotFoundException('User not found');
     }
     user.balances ??= {};
-    const currentBalance = parseFloat(user.balances[currency]?.toString() ?? '0');
+    const currentBalance = parseFloat(
+      user.balances[currency]?.toString() ?? '0',
+    );
     user.balances[currency] = currentBalance + amount;
     await this.usersService.updateByUserId(userId, { balances: user.balances });
+  }
+
+  private assertEscrowCurrency(escrow: Escrow): void {
+    if (escrow.currency !== 'XLM') {
+      throw new BadRequestException(
+        'Escrows currently support XLM currency only',
+      );
+    }
   }
 }

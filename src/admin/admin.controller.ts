@@ -23,12 +23,10 @@ import {
 } from '@nestjs/swagger';
 import { AdminService } from './admin.service';
 import { KycService } from '../kyc/kyc.service';
-import { KycStatus } from '../kyc/entities/kyc-application.entity';
 import { RejectKycDto } from '../kyc/dtos/kyc-reject';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { DataRequestType } from '../users/entities/data-request.entity';
 import { UserRole } from '../users/user.entity';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserQueryDto } from './dto/user-query.dto';
@@ -42,11 +40,15 @@ import {
   UpsertTransactionLimitDto,
 } from './dto/transaction-limit.dto';
 import { Response } from 'express';
-import { join } from 'path';
 import { AdminAuditLogsQueryDto } from './dto/admin-audit-logs-query.dto';
 import { AdminAuditLogsExportQueryDto } from './dto/admin-audit-logs-export-query.dto';
 import { UserKycTier } from '../users/user.entity';
 import { RedisService } from '../common/services/redis.service';
+import {
+  DataRequestFilterDto,
+  DataRequestQueryDto,
+} from './dto/data-request-query.dto';
+import { KycQueueQueryDto } from './dto/kyc-queue-query.dto';
 
 @ApiTags('Admin')
 @ApiBearerAuth()
@@ -83,46 +85,6 @@ export class AdminController {
     res.send(csv);
   }
 
-  // The following user endpoints have been moved to UsersAdminController in the Users module:
-  //
-  // @Get('users')
-  // @ApiOperation({ summary: 'List users with filtering (Admin only)' })
-  // @ApiResponse({ status: 200, description: 'Returns list of users' })
-  // @ApiResponse({ status: 400, description: 'Bad Request' })
-  // @ApiResponse({ status: 401, description: 'Unauthorized' })
-  // @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
-  // async getUsers(@Query() query: UserQueryDto) {
-  //   return this.adminService.getUsers(query);
-  // }
-  //
-  // @Get('users/:id')
-  // @ApiOperation({ summary: 'Get detailed user profile (Admin only)' })
-  // @ApiParam({ name: 'id', type: String, description: 'User UUID' })
-  // @ApiResponse({ status: 200, description: 'Returns detailed user profile' })
-  // @ApiResponse({ status: 400, description: 'Bad Request' })
-  // @ApiResponse({ status: 401, description: 'Unauthorized' })
-  // @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
-  // @ApiResponse({ status: 404, description: 'User not found' })
-  // async getUserById(@Param('id', ParseUUIDPipe) id: string) {
-  //   return this.adminService.getUserById(id);
-  // }
-  //
-  // @Patch('users/:id/role')
-  // @ApiOperation({ summary: 'Update user role (Admin only)' })
-  // @ApiParam({ name: 'id', type: String, description: 'User UUID' })
-  // @ApiBody({ type: UpdateUserRoleDto })
-  // @ApiResponse({ status: 200, description: 'User role updated successfully' })
-  // @ApiResponse({ status: 400, description: 'Bad Request' })
-  // @ApiResponse({ status: 401, description: 'Unauthorized' })
-  // @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
-  // @ApiResponse({ status: 404, description: 'User not found' })
-  // async updateUserRole(
-  //   @Param('id', ParseUUIDPipe) id: string,
-  //   @Body() updateDto: UpdateUserRoleDto,
-  //   @CurrentUser() admin: { userId: string },
-  // ) {
-  //   return this.adminService.updateUserRole(id, updateDto, admin.userId);
-  // }
   @Get('users')
   @ApiOperation({ summary: 'List users with filtering (Admin only)' })
   @ApiResponse({ status: 200, description: 'Returns list of users' })
@@ -175,9 +137,14 @@ export class AdminController {
   async updateUserPlan(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateDto: UpdateUserPlanDto,
-    @CurrentUser() admin: { userId: string },
+    @CurrentUser() admin: { userId: string; role: UserRole },
   ) {
-    return this.adminService.updateUserPlan(id, updateDto, admin.userId);
+    return this.adminService.updateUserPlan(
+      id,
+      updateDto,
+      admin.userId,
+      admin.role,
+    );
   }
 
   @Patch('users/:id/suspend')
@@ -191,9 +158,9 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'User not found' })
   async suspendUser(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() admin: { userId: string },
+    @CurrentUser() admin: { userId: string; role: UserRole },
   ) {
-    return this.adminService.suspendUser(id, admin.userId);
+    return this.adminService.suspendUser(id, admin.userId, admin.role);
   }
 
   @Patch('users/:id/unsuspend')
@@ -206,9 +173,9 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'User not found' })
   async unsuspendUser(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() admin: { userId: string },
+    @CurrentUser() admin: { userId: string; role: UserRole },
   ) {
-    return this.adminService.unsuspendUser(id, admin.userId);
+    return this.adminService.unsuspendUser(id, admin.userId, admin.role);
   }
 
   @Get('users/:id/data-requests')
@@ -223,9 +190,9 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'User not found' })
   async getUserRequests(
     @Param('id', ParseUUIDPipe) id: string,
-    @Query('type') type?: DataRequestType,
+    @Query() query: DataRequestFilterDto,
   ) {
-    return this.adminService.getUserRequests(id, type);
+    return this.adminService.getUserRequests(id, query);
   }
 
   @Patch('users/:id/data-requests/:requestId/process')
@@ -263,11 +230,8 @@ export class AdminController {
   @ApiResponse({ status: 200, description: 'Returns all data requests' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
-  async getAllRequests(
-    @Query('type') type?: DataRequestType,
-    @Query('status') status?: string,
-  ) {
-    return this.adminService.getAllRequests(type, status);
+  async getAllRequests(@Query() query: DataRequestQueryDto) {
+    return this.adminService.getAllRequests(query);
   }
 
   @Get('transactions')
@@ -341,13 +305,13 @@ export class AdminController {
 
   @Get('kyc')
   @ApiOperation({ summary: 'Get KYC applications queue (Admin only)' })
-  async getKycQueue(
-    @Query('tier') tier?: UserKycTier.STANDARD | UserKycTier.ENHANCED,
-    @Query('status') status?: KycStatus,
-    @Query('page') page: number = 1,
-    @Query('limit') limit: number = 20,
-  ) {
-    return this.kycService.getKycQueue(tier, status, page, limit);
+  async getKycQueue(@Query() query: KycQueueQueryDto) {
+    return this.kycService.getKycQueue(
+      query.tier,
+      query.status,
+      query.page,
+      query.limit,
+    );
   }
 
   @Post('kyc/:id/approve')
@@ -363,9 +327,10 @@ export class AdminController {
   @Post('kyc/:id/reject')
   @Audit('admin.kyc_reject')
   @ApiOperation({ summary: 'Reject a KYC application (Admin only)' })
+  @ApiBody({ type: RejectKycDto })
   async rejectKyc(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: { reason: string; requireResubmission?: boolean },
+    @Body() dto: RejectKycDto,
     @CurrentUser() admin: { userId: string },
   ) {
     return this.kycService.rejectKyc(
@@ -376,48 +341,25 @@ export class AdminController {
     );
   }
 
-  // ── KYC File Serving (must be before kyc/:id to avoid route conflict) ──
+  // ── KYC document access (kept before any kyc/:id route) ──
+  //
+  // The old `kyc-file/:userId/:version/:filename` route joined raw route params
+  // into a filesystem path, so `..` segments served arbitrary server files
+  // (including .env) to any admin, and it never matched the `${env}/kyc/...`
+  // storage layout anyway. Documents are exposed as short-lived signed URLs.
 
-  @Get('kyc-file/:userId/:version/:filename')
-  @ApiOperation({ summary: 'Serve KYC uploaded file (Admin only)' })
-  @ApiParam({ name: 'userId', type: String })
-  @ApiParam({ name: 'version', type: String })
-  @ApiParam({ name: 'filename', type: String })
-  @ApiResponse({ status: 200, description: 'Returns the requested file' })
-  @ApiResponse({ status: 404, description: 'File not found' })
-  serveKycFile(
-    @Param('userId') userId: string,
-    @Param('version') version: string,
-    @Param('filename') filename: string,
-    @Res() res,
-  ) {
-    const filePath = join(
-      process.cwd(),
-      'uploads',
-      'kyc',
-      userId,
-      version,
-      filename,
-    );
-    interface FileSendError {
-      message?: string;
-      code?: string;
-      status?: number;
-    }
-
-    interface TypedResponse {
-      sendFile(filePath: string, cb?: (err?: FileSendError) => void): unknown;
-      status(code: number): { send(body: unknown): unknown };
-      send(body: unknown): unknown;
-    }
-
-    const typedRes = res as TypedResponse;
-
-    return typedRes.sendFile(filePath, (err?: FileSendError) => {
-      if (err) {
-        typedRes.status(404).send({ message: 'File not found' });
-      }
-    });
+  @Get('kyc/:id/documents')
+  @ApiOperation({
+    summary: 'Signed document URLs for a KYC application (Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'KYC application id' })
+  @ApiResponse({
+    status: 200,
+    description: 'Short-lived signed URL per stored document',
+  })
+  @ApiResponse({ status: 404, description: 'KYC application not found' })
+  getKycDocuments(@Param('id', ParseUUIDPipe) id: string) {
+    return this.kycService.getDocumentUrls(id);
   }
 
   @Get('stats')
@@ -486,13 +428,18 @@ export class AdminController {
     schema: {
       example: {
         appliedMigrations: [
-          { id: 1, timestamp: '1760000000000', name: 'CreateNotificationPreferences1760000000000' },
+          {
+            id: 1,
+            timestamp: '1760000000000',
+            name: 'CreateNotificationPreferences1760000000000',
+          },
         ],
         snapshots: [
           {
             id: 'uuid',
             environment: 'staging',
-            snapshotKey: 'nexafx/pre-migration/staging/2026-06-27T00:00:00Z-3.dump',
+            snapshotKey:
+              'nexafx/pre-migration/staging/2026-06-27T00:00:00Z-3.dump',
             migrationCount: 3,
             status: 'APPLIED',
             appliedAt: '2026-06-27T00:05:00Z',
@@ -516,4 +463,3 @@ export class AdminController {
     return this.adminService.getMigrationHistory();
   }
 }
-

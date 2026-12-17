@@ -1,22 +1,26 @@
-import { Injectable } from '@nestjs/common';
+﻿import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
-import { Strategy, Profile } from 'passport-github2';
+import { Strategy, Profile, StrategyOptions } from 'passport-github2';
 import { AuthService } from '../auth.service';
 import { OAuthProvider } from '../entities/oauth-account.entity';
+import { RedisOAuthStateStore } from './redis-oauth-state.store';
 
 @Injectable()
 export class GithubStrategy extends PassportStrategy(Strategy, 'github') {
   constructor(
     configService: ConfigService,
     private readonly authService: AuthService,
+    stateStore: RedisOAuthStateStore,
   ) {
-    super({
+    const options: StrategyOptions & { store: RedisOAuthStateStore } = {
       clientID: configService.get<string>('GITHUB_CLIENT_ID')!,
       clientSecret: configService.get<string>('GITHUB_CLIENT_SECRET')!,
       callbackURL: configService.get<string>('GITHUB_CALLBACK_URL')!,
       scope: ['user:email'],
-    });
+      store: stateStore,
+    };
+    super(options);
   }
 
   async validate(
@@ -27,10 +31,23 @@ export class GithubStrategy extends PassportStrategy(Strategy, 'github') {
   ): Promise<any> {
     try {
       const rawProfile = profile as any;
-      const email =
-        rawProfile.emails?.[0]?.value ?? rawProfile._json?.email ?? null;
+      const emails: Array<{ value?: string; primary?: boolean; verified?: boolean }> =
+        rawProfile.emails ?? [];
+
+      const preferred =
+        emails.find((entry) => entry.primary && entry.verified) ??
+        emails.find((entry) => entry.verified) ??
+        null;
+
+      const email = preferred?.value ?? rawProfile._json?.email ?? null;
       if (!email) {
         return done(null, { error: 'No email found in GitHub profile' });
+      }
+
+      if (!preferred && !rawProfile._json?.email) {
+        return done(null, {
+          error: 'No verified email found in GitHub profile',
+        });
       }
 
       const nameParts = (

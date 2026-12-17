@@ -1,28 +1,47 @@
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 
+function isMissingTableError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: string }).code === '42P01'
+  );
+}
+
 /**
  * Truncate all tables in the database
  * Keep schema intact for speed
  */
 export async function truncateAll(dataSource: DataSource): Promise<void> {
-  const entities = dataSource.entityMetadatas;
-  
-  for (const entity of entities) {
-    try {
-      const repository = dataSource.getRepository(entity.name);
-      await repository.query(
-        `TRUNCATE TABLE "${entity.tableName}" CASCADE;`,
-      );
-    } catch (error) {
-      // Ignore tables that might not exist or can't be truncated
-      console.warn(`Failed to truncate ${entity.tableName}:`, error.message);
+  const tables = dataSource.entityMetadatas.map((entity) =>
+    entity.tablePath
+      .split('.')
+      .map((part) => `"${part.replace(/"/g, '""')}"`)
+      .join('.'),
+  );
+
+  if (tables.length === 0) {
+    return;
+  }
+
+  try {
+    await dataSource.query(
+      `TRUNCATE TABLE ${tables.join(', ')} RESTART IDENTITY CASCADE`,
+    );
+  } catch (error) {
+    if (isMissingTableError(error)) {
+      console.warn('Failed to truncate tables:', error);
+      return;
     }
+    throw error;
   }
 }
 
 /**
- * Seed a test user in the database
+ * Seed a test user directly in the "users" table.
+ * Bypasses the auth flow entirely — used when a spec needs a raw user row.
  */
 export async function seedTestUser(
   dataSource: DataSource,
@@ -31,60 +50,58 @@ export async function seedTestUser(
     password?: string;
     firstName?: string;
     lastName?: string;
+    role?: string;
     isVerified?: boolean;
     isActive?: boolean;
-    kycStatus?: string;
   },
 ): Promise<any> {
   const email = options?.email || 'test@example.com';
   const rawPassword = options?.password || 'TestPassword123!';
   const firstName = options?.firstName || 'Test';
   const lastName = options?.lastName || 'User';
+  const role = options?.role || 'USER';
   const isVerified = options?.isVerified ?? true;
   const isActive = options?.isActive ?? true;
 
-  // Hash password using bcrypt (same logic as auth service)
   const hashedPassword = await bcrypt.hash(rawPassword, 10);
 
-  // Insert user into users table
   const result = await dataSource.query(
     `
-    INSERT INTO "user" (
-      email, 
-      password, 
-      first_name, 
-      last_name, 
-      is_verified, 
-      is_active,
-      created_at,
-      updated_at
+    INSERT INTO "users" (
+      email,
+      password,
+      "firstName",
+      "lastName",
+      role,
+      "isVerified",
+      "isActive",
+      "walletPublicKey",
+      "walletSecretKeyEncrypted",
+      "referralCode"
     )
-    VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     RETURNING *
     `,
-    [email, hashedPassword, firstName, lastName, isVerified, isActive],
+    [
+      email,
+      hashedPassword,
+      firstName,
+      lastName,
+      role,
+      isVerified,
+      isActive,
+      'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      'encrypted-test-secret',
+      generateReferralCode(),
+    ],
   );
 
-  const user = result[0];
-
-  // If specified, set KYC status
-  if (options?.kycStatus) {
-    await dataSource.query(
-      `
-      UPDATE "user" 
-      SET kyc_status = $1 
-      WHERE id = $2
-      `,
-      [options.kycStatus, user.id],
-    );
-    user.kycStatus = options.kycStatus;
-  }
-
-  return user;
+  return result[0];
 }
 
 /**
- * Seed an admin user
+ * Seed an admin user directly in the "users" table.
+ * Returns the row with the plaintext password for login flows.
  */
 export async function seedAdminUser(
   dataSource: DataSource,
@@ -93,57 +110,33 @@ export async function seedAdminUser(
     password?: string;
   },
 ): Promise<any> {
-  const email = options?.email || 'admin@example.com';
-  const rawPassword = options?.password || 'AdminPassword123!';
-
-  const hashedPassword = await bcrypt.hash(rawPassword, 10);
-
-  const result = await dataSource.query(
-    `
-    INSERT INTO "user" (
-      email, 
-      password, 
-      first_name, 
-      last_name, 
-      is_verified, 
-      is_active,
-      role,
-      created_at,
-      updated_at
-    )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
-    RETURNING *
-    `,
-    [email, hashedPassword, 'Admin', 'User', true, true, 'ADMIN'],
-  );
-
-  return result[0];
+  return seedTestUser(dataSource, {
+    email: options?.email || 'admin@example.com',
+    password: options?.password || 'AdminPassword123!',
+    firstName: 'Admin',
+    lastName: 'User',
+    role: 'ADMIN',
+  });
 }
 
 /**
- * Create a KYC application for a user
+ * Seed a super-admin user directly in the "users" table.
+ * Returns the row with the plaintext password for login flows.
  */
-export async function createKycApplication(
+export async function seedSuperAdminUser(
   dataSource: DataSource,
-  userId: string,
-  status: string = 'PENDING',
+  options?: {
+    email?: string;
+    password?: string;
+  },
 ): Promise<any> {
-  const result = await dataSource.query(
-    `
-    INSERT INTO "kyc_application" (
-      user_id,
-      status,
-      tier,
-      created_at,
-      updated_at
-    )
-    VALUES ($1, $2, $3, NOW(), NOW())
-    RETURNING *
-    `,
-    [userId, status, 'STANDARD'],
-  );
-
-  return result[0];
+  return seedTestUser(dataSource, {
+    email: options?.email || 'superadmin@example.com',
+    password: options?.password || 'SuperAdminPassword123!',
+    firstName: 'Super',
+    lastName: 'Admin',
+    role: 'SUPER_ADMIN',
+  });
 }
 
 /**
@@ -157,35 +150,73 @@ export async function getLatestOtp(
   try {
     const result = await dataSource.query(
       `
-      SELECT code 
-      FROM "otp" 
-      WHERE email = $1 
-      ORDER BY created_at DESC 
+      SELECT code
+      FROM "otp"
+      WHERE email = $1
+      ORDER BY "createdAt" DESC
       LIMIT 1
       `,
       [email],
     );
     return result[0]?.code || null;
-  } catch (error) {
+  } catch {
     return null;
   }
 }
 
 /**
- * Clear all data and run migrations
- * Called once before all tests in a suite
+ * Truncate all tables.
+ * Called once before all tests in a suite.
+ *
+ * The data source is optional: the connection pool is owned by the Nest
+ * app, so suites that only need the truncate pass the app's DataSource and
+ * suites that manage their own data source can call this with no argument.
  */
 export async function setupTestDatabase(
-  dataSource: DataSource,
+  dataSource?: DataSource,
 ): Promise<void> {
-  // Run pending migrations
-  try {
-    await dataSource.runMigrations();
-  } catch (error) {
-    // Migrations might already be run
-    console.warn('Migrations already run or skipped:', error.message);
+  if (dataSource) {
+    await truncateAll(dataSource);
   }
+}
 
-  // Truncate all tables
-  await truncateAll(dataSource);
+/**
+ * Truncate all tables between individual tests.
+ * Kept distinct from setupTestDatabase so suites can read as
+ * before-all/after-all vs before-each.
+ */
+export async function cleanDatabase(dataSource?: DataSource): Promise<void> {
+  if (dataSource) {
+    await truncateAll(dataSource);
+  }
+}
+
+/**
+ * Release database resources at the end of a suite.
+ * The TypeORM pool is closed by app.close(), so this is a no-op unless a
+ * suite created its own data source.
+ */
+export async function teardownTestDatabase(
+  dataSource?: DataSource,
+): Promise<void> {
+  if (dataSource && typeof dataSource.destroy === 'function') {
+    await dataSource.destroy();
+  }
+}
+
+/** Alias of teardownTestDatabase for suites that close the database. */
+export async function closeTestDatabase(
+  dataSource?: DataSource,
+): Promise<void> {
+  await teardownTestDatabase(dataSource);
+}
+
+/** Random 8-char uppercase referral code; unique per seed call. */
+function generateReferralCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 8; i += 1) {
+    code += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return code;
 }

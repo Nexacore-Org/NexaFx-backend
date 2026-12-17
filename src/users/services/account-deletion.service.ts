@@ -1,8 +1,15 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+﻿import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In } from 'typeorm';
 import { UsersService } from '../users.service';
-import { RefreshTokensService } from '../../tokens/refresh-tokens.service';
+import { RefreshToken } from '../../tokens/refresh-token.entity';
+import { BackupCode } from '../../two-factor/entities/backup-code.entity';
+import { OAuthAccount } from '../../auth/entities/oauth-account.entity';
 import { User } from '../user.entity';
 import { DataRequest } from '../entities/data-request.entity';
 import {
@@ -12,6 +19,7 @@ import {
 import { Transaction } from '../../transactions/entities/transaction.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
 import { KycRecord } from '../../kyc/entities/kyc.entity';
+import { Wallet } from '../../wallets/entities/wallet.entity';
 import { Beneficiary } from '../../beneficiaries/entities/beneficiary.entity';
 import { AuditLog } from '../../audit-logs/entities/audit-log.entity';
 import { NotificationType } from '../../notifications/entities/notification.entity';
@@ -21,6 +29,7 @@ import { NotificationsService } from '../../notifications/notifications.service'
 export class AccountDeletionService {
   private readonly logger = new Logger(AccountDeletionService.name);
   private readonly HARD_DELETE_DAYS = 30;
+  private readonly AUDIT_LOG_RETENTION_DAYS = 365;
 
   constructor(
     @InjectRepository(User)
@@ -38,7 +47,6 @@ export class AccountDeletionService {
     @InjectRepository(AuditLog)
     private readonly auditLogRepository: Repository<AuditLog>,
     private readonly usersService: UsersService,
-    private readonly refreshTokensService: RefreshTokensService,
     private readonly notificationsService: NotificationsService,
     private readonly dataSource: DataSource,
   ) {}
@@ -49,7 +57,6 @@ export class AccountDeletionService {
       throw new NotFoundException('User not found');
     }
 
-    // Check for existing deletion request
     const existingRequest = await this.dataRequestRepository.findOne({
       where: {
         userId,
@@ -59,7 +66,9 @@ export class AccountDeletionService {
     });
 
     if (existingRequest) {
-      throw new Error('An account deletion request is already in progress.');
+      throw new ConflictException(
+        'An account deletion request is already in progress.',
+      );
     }
 
     const dataRequest = this.dataRequestRepository.create({
@@ -77,7 +86,6 @@ export class AccountDeletionService {
       `Account deletion requested for user ${userId}, request ID: ${saved.id}`,
     );
 
-    // Start async processing
     this.processAccountDeletion(saved.id).catch((err) => {
       this.logger.error(
         `Failed to process account deletion for request ${saved.id}:`,
@@ -104,28 +112,18 @@ export class AccountDeletionService {
       request.status = DataRequestStatus.PROCESSING;
       await this.dataRequestRepository.save(request);
 
-      this.logger.log(
-        `Processing account deletion for user ${userId}, request ${requestId}`,
-      );
-
       await this.anonymizeUserAccount(userId);
 
       request.status = DataRequestStatus.COMPLETE;
       request.completedAt = new Date();
       await this.dataRequestRepository.save(request);
 
-      // Schedule hard delete in 30 days
       const hardDeleteAt = new Date();
       hardDeleteAt.setDate(hardDeleteAt.getDate() + this.HARD_DELETE_DAYS);
 
-      this.logger.log(
-        `Account deletion completed for user ${userId}. Hard delete scheduled for ${hardDeleteAt.toISOString()}`,
-      );
-
-      // Send notification
       await this.notificationsService.create({
         userId,
-        type: NotificationType.SYSTEM,
+        type: NotificationType.SECURITY_ALERT,
         title: 'Account Deletion Processed',
         message: `Your account has been anonymized. Your data will be permanently deleted in ${this.HARD_DELETE_DAYS} days.`,
         metadata: { hardDeleteAt: hardDeleteAt.toISOString(), requestId },
@@ -144,7 +142,7 @@ export class AccountDeletionService {
       try {
         await this.notificationsService.create({
           userId,
-          type: NotificationType.SYSTEM,
+          type: NotificationType.SECURITY_ALERT,
           title: 'Account Deletion Failed',
           message:
             'Your account deletion request failed. Please try again later.',
@@ -174,7 +172,6 @@ export class AccountDeletionService {
         throw new NotFoundException('User not found');
       }
 
-      // Anonymize PII fields
       const suffix = `DELETED_${userId}`;
 
       user.email = `deleted_${suffix}@nexafx.invalid`;
@@ -188,36 +185,38 @@ export class AccountDeletionService {
       user.isTwoFactorEnabled = false;
       user.fcmTokens = [];
       user.balances = {};
+      user.onChainBalances = {};
       user.isSuspended = false;
       user.isDeleted = true;
+      if ('deletedAt' in user) {
+        (user as any).deletedAt = new Date();
+      }
 
-      await queryRunner.manager.save(user);
+      await queryRunner.manager.save(User, user);
 
-      // Revoke all refresh tokens
       await queryRunner.manager.update(
-        'refresh_token',
+        RefreshToken,
         { userId },
         { revokedAt: new Date() },
       );
 
-      // Anonymize KYC records
+      await queryRunner.manager.delete(BackupCode, { userId });
+      await queryRunner.manager.delete(OAuthAccount, { userId });
+
       await queryRunner.manager.update(
         KycRecord,
         { userId },
         {
           fullName: 'DELETED',
           documentNumber: 'DELETED',
-          documentFrontKey: null as any,
-          documentBackKey: null as any,
-          selfieKey: null as any,
+          documentFrontKey: 'deleted',
+          documentBackKey: 'deleted',
+          selfieKey: 'deleted',
           rejectionReason: 'Account deleted',
           status: 'rejected' as any,
         },
       );
 
-      // Note: Transactions are retained for compliance (only PII anonymized above)
-
-      // Anonymize beneficiaries
       await queryRunner.manager.update(
         Beneficiary,
         { userId },
@@ -227,18 +226,19 @@ export class AccountDeletionService {
         },
       );
 
-      // Note: Audit logs are retained for compliance
-      // Only clear IP/userAgent in audit logs if they contain PII
+      await queryRunner.manager.update(
+        Wallet,
+        { userId },
+        { encryptedSecretKey: 'deleted' },
+      );
 
-      // Clear notifications content
       await queryRunner.manager.update(
         Notification,
         { userId },
         {
           title: 'Account Deleted',
-          message: 'This account has been anonymized',
-          metadata: null as any,
-          actionUrl: null as any,
+          body: 'This account has been anonymized',
+          data: {},
         },
       );
 
@@ -260,12 +260,12 @@ export class AccountDeletionService {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - this.HARD_DELETE_DAYS);
 
-    // Find deletion requests that are COMPLETE and older than 30 days
     const deletionRequests = await this.dataRequestRepository
       .createQueryBuilder('dr')
       .where('dr.type = :type', { type: DataRequestType.DELETION })
       .andWhere('dr.status = :status', { status: DataRequestStatus.COMPLETE })
       .andWhere('dr.completedAt < :cutoff', { cutoff: cutoffDate })
+      .andWhere('dr.hardDeletedAt IS NULL')
       .getMany();
 
     if (deletionRequests.length === 0) {
@@ -273,21 +273,20 @@ export class AccountDeletionService {
       return { deleted: 0, processed: 0 };
     }
 
-    this.logger.log(
-      `[Hard Delete] Found ${deletionRequests.length} accounts ready for hard delete`,
-    );
-
-    const userIds = deletionRequests.map((req) => req.userId);
     let deletedCount = 0;
 
-    for (const userId of userIds) {
+    for (const request of deletionRequests) {
       try {
-        await this.hardDeleteUser(userId);
+        await this.hardDeleteUser(request.userId);
+        request.hardDeletedAt = new Date();
+        await this.dataRequestRepository.save(request);
         deletedCount++;
-        this.logger.log(`[Hard Delete] Permanently deleted user: ${userId}`);
+        this.logger.log(
+          `[Hard Delete] Permanently deleted user: ${request.userId}`,
+        );
       } catch (error) {
         this.logger.error(
-          `[Hard Delete] Failed to delete user ${userId}:`,
+          `[Hard Delete] Failed to delete user ${request.userId}:`,
           error,
         );
       }
@@ -305,7 +304,6 @@ export class AccountDeletionService {
     await queryRunner.startTransaction();
 
     try {
-      // Get user
       const user = await queryRunner.manager.findOne(User, {
         where: { id: userId },
       });
@@ -314,7 +312,6 @@ export class AccountDeletionService {
         throw new NotFoundException('User not found');
       }
 
-      // Anonymize PII fields on user record
       const suffix = `DELETED_${userId}`;
       user.email = `deleted_${suffix}@nexafx.invalid`;
       user.firstName = 'DELETED';
@@ -327,34 +324,38 @@ export class AccountDeletionService {
       user.isTwoFactorEnabled = false;
       user.fcmTokens = [];
       user.balances = {};
+      user.onChainBalances = {};
       user.isSuspended = false;
       user.isDeleted = true;
+      if ('deletedAt' in user) {
+        (user as any).deletedAt = new Date();
+      }
 
       await queryRunner.manager.save(User, user);
 
-      // Revoke all refresh tokens
       await queryRunner.manager.update(
-        'refresh_token',
+        RefreshToken,
         { userId },
         { revokedAt: new Date() },
       );
 
-      // Anonymize KYC records
+      await queryRunner.manager.delete(BackupCode, { userId });
+      await queryRunner.manager.delete(OAuthAccount, { userId });
+
       await queryRunner.manager.update(
         KycRecord,
         { userId },
         {
           fullName: 'DELETED',
           documentNumber: 'DELETED',
-          documentFrontKey: null as any,
-          documentBackKey: null as any,
-          selfieKey: null as any,
+          documentFrontKey: 'deleted',
+          documentBackKey: 'deleted',
+          selfieKey: 'deleted',
           rejectionReason: 'Account deleted',
           status: 'rejected' as any,
         },
       );
 
-      // Anonymize beneficiaries
       await queryRunner.manager.update(
         Beneficiary,
         { userId },
@@ -364,18 +365,37 @@ export class AccountDeletionService {
         },
       );
 
-      // Delete notifications
+      await queryRunner.manager.update(
+        Wallet,
+        { userId },
+        { encryptedSecretKey: 'deleted' },
+      );
+
       await queryRunner.manager.delete(Notification, { userId });
 
-      // Delete audit logs
-      await queryRunner.manager.delete(AuditLog, { actorId: userId });
+      const auditRetentionCutoff = new Date();
+      auditRetentionCutoff.setDate(
+        auditRetentionCutoff.getDate() - this.AUDIT_LOG_RETENTION_DAYS,
+      );
+      await queryRunner.manager
+        .createQueryBuilder()
+        .delete()
+        .from(AuditLog)
+        .where('actorId = :userId', { userId })
+        .andWhere('createdAt < :cutoff', { cutoff: auditRetentionCutoff })
+        .execute();
 
-      // Delete price alerts
+      // Pseudonymize retained audit logs (if retained for compliance window)
+      await queryRunner.manager.update(
+        AuditLog,
+        { actorId: userId },
+        { actorId: null, ipAddress: null, userAgent: null } as any,
+      );
+
       await queryRunner.manager.delete('rate_alerts', { userId });
-      await queryRunner.manager.delete('rate_alert_price_history', { userId });
-
-      // Delete referral records where user is referee
       await queryRunner.manager.delete('referrals', { refereeId: userId });
+
+      await queryRunner.manager.delete(User, { id: userId });
 
       await queryRunner.commitTransaction();
     } catch (error) {

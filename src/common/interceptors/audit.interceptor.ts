@@ -3,6 +3,7 @@ import {
   NestInterceptor,
   ExecutionContext,
   CallHandler,
+  Logger,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Observable } from 'rxjs';
@@ -13,13 +14,18 @@ import { AUDIT_ACTION_KEY } from '../decorators/audit.decorator';
 
 @Injectable()
 export class AuditInterceptor implements NestInterceptor {
+  private readonly logger = new Logger(AuditInterceptor.name);
+
   constructor(
     private readonly reflector: Reflector,
     private readonly auditLogsService: AuditLogsService,
     private readonly usersService: UsersService,
   ) {}
 
-  async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<any>> {
+  async intercept(
+    context: ExecutionContext,
+    next: CallHandler,
+  ): Promise<Observable<any>> {
     const request = context.switchToHttp().getRequest();
     const action = this.reflector.get<string>(
       AUDIT_ACTION_KEY,
@@ -52,7 +58,15 @@ export class AuditInterceptor implements NestInterceptor {
     const sanitizeBody = (body: any): any => {
       if (!body) return body;
       const sanitized = { ...body };
-      const sensitiveFields = ['password', 'token', 'secret', 'privateKey', 'pin', 'totpCode', 'otp'];
+      const sensitiveFields = [
+        'password',
+        'token',
+        'secret',
+        'privateKey',
+        'pin',
+        'totpCode',
+        'otp',
+      ];
       sensitiveFields.forEach((field) => {
         if (sanitized[field]) {
           sanitized[field] = '[REDACTED]';
@@ -63,20 +77,32 @@ export class AuditInterceptor implements NestInterceptor {
 
     return next.handle().pipe(
       tap({
-        next: async (response) => {
+        next: (response) => {
           let finalAction = action;
           // Resolve dynamic action name for KYC review
           if (action === 'kyc.review') {
-            const decision = request.body?.status || request.body?.decision || response?.status;
-            if (decision === 'approved' || decision === 'APPROVED' || decision === 'APPROVE') {
+            const decision =
+              request.body?.status ||
+              request.body?.decision ||
+              response?.status;
+            if (
+              decision === 'approved' ||
+              decision === 'APPROVED' ||
+              decision === 'APPROVE'
+            ) {
               finalAction = 'kyc.approved';
-            } else if (decision === 'rejected' || decision === 'REJECTED' || decision === 'REJECT') {
+            } else if (
+              decision === 'rejected' ||
+              decision === 'REJECTED' ||
+              decision === 'REJECT'
+            ) {
               finalAction = 'kyc.rejected';
             }
           }
 
           // Resolve resourceId
-          let resourceId = response?.id || response?.user?.id || request.params?.id || null;
+          const resourceId =
+            response?.id || response?.user?.id || request.params?.id || null;
 
           const metadata: Record<string, any> = {
             method: request.method,
@@ -89,18 +115,23 @@ export class AuditInterceptor implements NestInterceptor {
             metadata.impersonatedByAdminId = request.user.impersonatedBy;
           }
 
-          // Asynchronously write audit log (without blocking request execution)
-          this.auditLogsService.log(
-            actorId,
-            finalAction,
-            resourceType,
-            resourceId,
-            'SUCCESS',
-            metadata,
-            request,
-          ).catch(() => {});
+          this.auditLogsService
+            .log(
+              actorId,
+              finalAction,
+              resourceType,
+              resourceId,
+              'SUCCESS',
+              metadata,
+              request,
+            )
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `Failed to write audit log for ${finalAction}: ${error instanceof Error ? error.message : String(error)}`,
+              ),
+            );
         },
-        error: async (err) => {
+        error: (err) => {
           const metadata: Record<string, any> = {
             method: request.method,
             url: encodeURI(String(request.url ?? '')),
@@ -115,15 +146,21 @@ export class AuditInterceptor implements NestInterceptor {
 
           const resourceId = request.params?.id || null;
 
-          this.auditLogsService.log(
-            actorId,
-            action,
-            resourceType,
-            resourceId,
-            'FAILURE',
-            metadata,
-            request,
-          ).catch(() => {});
+          this.auditLogsService
+            .log(
+              actorId,
+              action,
+              resourceType,
+              resourceId,
+              'FAILURE',
+              metadata,
+              request,
+            )
+            .catch((error: unknown) =>
+              this.logger.warn(
+                `Failed to write audit log for ${action}: ${error instanceof Error ? error.message : String(error)}`,
+              ),
+            );
         },
       }),
     );

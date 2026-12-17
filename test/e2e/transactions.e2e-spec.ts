@@ -2,13 +2,13 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { DataSource } from 'typeorm';
 import { AppModule } from '../../src/app.module';
+import { StellarService } from '../../src/modules/stellar/stellar.service';
 import { createTestApp } from '../helpers/app.helper';
 import {
   truncateAll,
   seedTestUser,
   getLatestOtp,
   setupTestDatabase,
-  createKycApplication,
 } from '../helpers/db.helper';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -67,10 +67,10 @@ describe('Transactions E2E Tests', () => {
     );
     kycApprovedUserId = kycUserResult[0].id;
 
-    await dataSource.query(
-      `UPDATE "user" SET kyc_status = $1 WHERE id = $2`,
-      ['APPROVED', kycApprovedUserId],
-    );
+    await dataSource.query(`UPDATE "user" SET kyc_status = $1 WHERE id = $2`, [
+      'APPROVED',
+      kycApprovedUserId,
+    ]);
 
     // Setup non-KYC user
     const nonKycEmail = 'non-kyc@example.com';
@@ -110,7 +110,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -128,7 +128,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${nonKycUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -139,7 +139,7 @@ describe('Transactions E2E Tests', () => {
       await request(app.getHttpServer())
         .post('/v1/transactions/deposit')
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -154,7 +154,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey,
         })
@@ -167,7 +167,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey,
         });
@@ -186,7 +186,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '-100',
+          amount: -100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -198,12 +198,37 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'INVALID',
           idempotencyKey: uuidv4(),
         })
         .expect(400);
     });
+  });
+
+  it('returns pending deposit instructions without sending platform funds', async () => {
+    const sendPaymentSpy = jest.spyOn(
+      app.get(StellarService),
+      'sendPayment',
+    );
+
+    try {
+      const response = await request(app.getHttpServer())
+        .post('/v1/transactions/deposit')
+        .set('Authorization', `Bearer ${kycApprovedUserToken}`)
+        .send({
+          amount: 100,
+          currency: 'USD',
+        })
+        .expect(201);
+
+      expect(response.body.status).toBe('PENDING');
+      expect(response.body.depositAddress).toEqual(expect.any(String));
+      expect(response.body.depositMemo).toMatch(/^[a-f0-9]{28}$/);
+      expect(sendPaymentSpy).not.toHaveBeenCalled();
+    } finally {
+      sendPaymentSpy.mockRestore();
+    }
   });
 
   describe('POST /transactions/withdraw', () => {
@@ -212,7 +237,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/withdraw')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '50',
+          amount: 50,
           currency: 'USD',
           destination: 'user_wallet_address',
           idempotencyKey: uuidv4(),
@@ -229,7 +254,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/withdraw')
         .set('Authorization', `Bearer ${nonKycUserToken}`)
         .send({
-          amount: '50',
+          amount: 50,
           currency: 'USD',
           destination: 'user_wallet_address',
           idempotencyKey: uuidv4(),
@@ -242,7 +267,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/withdraw')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '1000000',
+          amount: 1000000,
           currency: 'USD',
           destination: 'user_wallet_address',
           idempotencyKey: uuidv4(),
@@ -260,7 +285,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -283,7 +308,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -313,7 +338,7 @@ describe('Transactions E2E Tests', () => {
           .post('/v1/transactions/deposit')
           .set('Authorization', `Bearer ${kycApprovedUserToken}`)
           .send({
-            amount: '100',
+            amount: 100,
             currency: 'USD',
             idempotencyKey: uuidv4(),
           })
@@ -330,10 +355,24 @@ describe('Transactions E2E Tests', () => {
       expect(Array.isArray(response.body.data)).toBe(true);
     });
 
-    it('should require authentication', async () => {
+    it('accepts numeric query parameters without implicit conversion', async () => {
+      const response = await request(app.getHttpServer())
+        .get('/v1/transactions?page=2&limit=5')
+        .set('Authorization', `Bearer ${kycApprovedUserToken}`)
+        .expect(200);
+
+      expect(response.body.data.transactions).toBeDefined();
+    });
+
+    it('rejects a page size above the maximum', async () => {
       await request(app.getHttpServer())
-        .get('/v1/transactions')
-        .expect(401);
+        .get('/v1/transactions?page=1&limit=101')
+        .set('Authorization', `Bearer ${kycApprovedUserToken}`)
+        .expect(400);
+    });
+
+    it('should require authentication', async () => {
+      await request(app.getHttpServer()).get('/v1/transactions').expect(401);
     });
 
     it('should only show user own transactions', async () => {
@@ -342,7 +381,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -360,6 +399,16 @@ describe('Transactions E2E Tests', () => {
     });
   });
 
+  describe('GET /fees/estimate', () => {
+    it('accepts a numeric amount query without implicit conversion', async () => {
+      const response = await request(app.getHttpServer())
+        .get('/v1/fees/estimate?type=WITHDRAW&currency=XLM&amount=100')
+        .expect(200);
+
+      expect(response.body.data.grossAmount).toBe('100.00000000');
+    });
+  });
+
   describe('GET /transactions/:id', () => {
     it('should retrieve transaction details', async () => {
       // Create a transaction
@@ -367,7 +416,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })
@@ -401,7 +450,7 @@ describe('Transactions E2E Tests', () => {
         .post('/v1/transactions/deposit')
         .set('Authorization', `Bearer ${kycApprovedUserToken}`)
         .send({
-          amount: '100',
+          amount: 100,
           currency: 'USD',
           idempotencyKey: uuidv4(),
         })

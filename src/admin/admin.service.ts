@@ -13,6 +13,7 @@ import {
   LessThanOrEqual,
 } from 'typeorm';
 import { User, UserRole, UserPlan } from '../users/user.entity';
+import { UsersService } from '../users/users.service';
 import {
   Transaction,
   TransactionStatus,
@@ -44,7 +45,6 @@ import { AdminAuditLogsQueryDto } from './dto/admin-audit-logs-query.dto';
 import { Logger } from '@nestjs/common';
 import {
   DataRequest,
-  DataRequestType,
   DataRequestStatus,
 } from '../users/entities/data-request.entity';
 import { UpdateUserPlanDto } from './dto/update-user-plan.dto';
@@ -60,6 +60,11 @@ import {
   SnapshotStatus,
 } from '../database/entities/migration-snapshot.entity';
 import { DataSource } from 'typeorm';
+import { TransactionsService } from '../transactions/services/transaction.service';
+import {
+  DataRequestFilterDto,
+  DataRequestQueryDto,
+} from './dto/data-request-query.dto';
 
 @Injectable()
 export class AdminService {
@@ -84,6 +89,8 @@ export class AdminService {
     @InjectRepository(MigrationSnapshot)
     private readonly migrationSnapshotRepository: Repository<MigrationSnapshot>,
     private readonly dataSource: DataSource,
+    private readonly transactionsService: TransactionsService,
+    private readonly usersService: UsersService,
   ) {}
 
   async listTransactionLimits() {
@@ -395,10 +402,10 @@ export class AdminService {
   }
 
   async getUserById(id: string) {
-    const user = await this.userRepository.findOne({
-      where: { id },
-      relations: ['kycRecords', 'transactions'], // Load related data if needed
-    });
+    // Load no relations: `kycRecords`/`transactions` are not relations on User,
+    // so TypeORM threw EntityPropertyNotFoundError and every /admin/users/:id
+    // action that goes through here returned a 500.
+    const user = await this.userRepository.findOne({ where: { id } });
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -445,15 +452,37 @@ export class AdminService {
     return user;
   }
 
-  async suspendUser(id: string, adminId: string) {
+  async suspendUser(id: string, adminId: string, actorRole?: UserRole) {
     const user = await this.getUserById(id);
+
+    if (id === adminId) {
+      throw new BadRequestException('You cannot suspend your own account');
+    }
+
+    const targetIsAdminTier =
+      user.role === UserRole.ADMIN || user.role === UserRole.SUPER_ADMIN;
+    if (targetIsAdminTier && actorRole !== UserRole.SUPER_ADMIN) {
+      throw new ForbiddenException(
+        'Only a SUPER_ADMIN can suspend an admin-tier account',
+      );
+    }
+
+    if (user.role === UserRole.SUPER_ADMIN) {
+      const activeSuperAdmins = await this.userRepository.count({
+        where: { role: UserRole.SUPER_ADMIN, isSuspended: false },
+      });
+      if (activeSuperAdmins <= 1) {
+        throw new BadRequestException(
+          'The last active SUPER_ADMIN cannot be suspended',
+        );
+      }
+    }
 
     if (user.isSuspended) {
       throw new BadRequestException('User is already suspended');
     }
 
-    user.isSuspended = true;
-    await this.userRepository.save(user);
+    await this.usersService.bumpTokenVersion(id, { isSuspended: true });
 
     await this.auditLogsService.logAuthEvent(
       adminId,
@@ -465,8 +494,20 @@ export class AdminService {
     return { message: 'User suspended successfully' };
   }
 
-  async unsuspendUser(id: string, adminId: string) {
+  async unsuspendUser(id: string, adminId: string, actorRole?: UserRole) {
     const user = await this.getUserById(id);
+
+    if (id === adminId) {
+      throw new BadRequestException('You cannot change your own status');
+    }
+
+    const targetIsAdminTier =
+      user.role === UserRole.ADMIN || user.role === UserRole.SUPER_ADMIN;
+    if (targetIsAdminTier && actorRole !== UserRole.SUPER_ADMIN) {
+      throw new ForbiddenException(
+        'Only a SUPER_ADMIN can change an admin-tier account',
+      );
+    }
 
     if (!user.isSuspended) {
       throw new BadRequestException('User is not suspended');
@@ -567,36 +608,20 @@ export class AdminService {
       );
     }
 
-    const transaction = await this.transactionRepository.findOne({
-      where: { id: transactionId },
-    });
-
-    if (!transaction) {
-      throw new NotFoundException('Transaction not found');
-    }
-
-    const oldStatus = transaction.status;
-    transaction.status = status;
-    transaction.failureReason = reason;
-    await this.transactionRepository.save(transaction);
-
-    await this.auditLogsService.logTransactionEvent(
-      transaction.userId,
-      AuditAction.TRANSACTION_STATUS_UPDATED,
-      transaction.id,
-      {
-        oldStatus,
-        newStatus: status,
-        updatedBy: adminId,
-        reason,
-        ip: ipAddress,
-        device: userAgent,
-        adminOverride: true,
-      },
+    // One implementation for every manual status change: it enforces the
+    // transition table (409 on illegal moves) and applies the same balance and
+    // ledger effects as verifyTransaction, atomically.
+    const transaction = await this.transactionsService.updateTransactionStatus(
+      transactionId,
+      status,
+      adminId,
+      reason,
+      ipAddress,
+      userAgent,
     );
 
     this.logger.log(
-      `Transaction ${transactionId} status overridden by admin ${adminId}: ${oldStatus} -> ${status}. Reason: ${reason}`,
+      `Transaction ${transactionId} status overridden by admin ${adminId} to ${status}. Reason: ${reason}`,
     );
 
     return transaction;
@@ -606,10 +631,20 @@ export class AdminService {
     id: string,
     updateDto: UpdateUserPlanDto,
     adminId: string,
+    actorRole?: UserRole,
   ) {
     const user = await this.getUserById(id);
 
-    // No restrictions on changing plan for any role? Allow.
+    // A plan change on an admin-tier account is an admin decision, so it takes
+    // a SUPER_ADMIN — the same rule updateUserRole applies.
+    const targetIsAdminTier =
+      user.role === UserRole.ADMIN || user.role === UserRole.SUPER_ADMIN;
+    if (targetIsAdminTier && actorRole !== UserRole.SUPER_ADMIN) {
+      throw new ForbiddenException(
+        'Only a SUPER_ADMIN can change the plan of an admin-tier account',
+      );
+    }
+
     if (user.plan === updateDto.plan) {
       return user;
     }
@@ -632,7 +667,7 @@ export class AdminService {
     return user;
   }
 
-  async getUserRequests(id: string, type?: DataRequestType) {
+  async getUserRequests(id: string, filters: DataRequestFilterDto) {
     const user = await this.getUserById(id);
 
     const query = this.dataRequestRepository
@@ -640,8 +675,12 @@ export class AdminService {
       .where('dr."userId" = :userId', { userId: id })
       .orderBy('dr."requestedAt"', 'DESC');
 
-    if (type) {
-      query.andWhere('dr.type = :type', { type });
+    if (filters.type) {
+      query.andWhere('dr.type = :type', { type: filters.type });
+    }
+
+    if (filters.status) {
+      query.andWhere('dr.status = :status', { status: filters.status });
     }
 
     const requests = await query.getMany();
@@ -719,22 +758,58 @@ export class AdminService {
     return { message: 'Request cancelled successfully', request };
   }
 
-  async getAllRequests(type?: DataRequestType, status?: string) {
+  async getAllRequests(filters: DataRequestQueryDto) {
     const query = this.dataRequestRepository
       .createQueryBuilder('dr')
-      .leftJoinAndSelect('dr.user', 'user')
-      .orderBy('dr."requestedAt"', 'DESC');
+      .leftJoinAndMapOne(
+        'dr.user',
+        User,
+        'user',
+        'user.id = dr.userId',
+      )
+      .select([
+        'dr.id',
+        'dr.userId',
+        'dr.type',
+        'dr.status',
+        'dr.requestedAt',
+        'dr.completedAt',
+        'dr.hardDeletedAt',
+        'dr.downloadUrl',
+        'dr.expiresAt',
+        'dr.createdAt',
+        'dr.updatedAt',
+        'user.id',
+        'user.email',
+        'user.firstName',
+        'user.lastName',
+      ])
+      .orderBy('dr.requestedAt', 'DESC');
 
-    if (type) {
-      query.andWhere('dr.type = :type', { type });
+    if (filters.type) {
+      query.andWhere('dr.type = :type', { type: filters.type });
     }
 
-    if (status) {
-      query.andWhere('dr.status = :status', { status });
+    if (filters.status) {
+      query.andWhere('dr.status = :status', { status: filters.status });
     }
 
-    const requests = await query.getMany();
-    return { requests };
+    const page = filters.page ?? 1;
+    const limit = filters.limit ?? 20;
+    const [requests, total] = await query
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+
+    return {
+      requests,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   async getStats() {
@@ -751,7 +826,9 @@ export class AdminService {
       .select('transaction.currency', 'currency')
       .addSelect('SUM(CAST(transaction.amount AS DECIMAL))', 'volume')
       .where('transaction.createdAt >= :date30DaysAgo', { date30DaysAgo })
-      .andWhere('transaction.status = :status', { status: TransactionStatus.SUCCESS })
+      .andWhere('transaction.status = :status', {
+        status: TransactionStatus.SUCCESS,
+      })
       .groupBy('transaction.currency')
       .getRawMany();
 
@@ -794,11 +871,17 @@ export class AdminService {
     } as any);
   }
 
-  async streamAuditLogsCsv(response: Response, query: { from?: string; to?: string }) {
+  async streamAuditLogsCsv(
+    response: Response,
+    query: { from?: string; to?: string },
+  ) {
     const { from, to } = query;
 
     response.setHeader('Content-Type', 'text/csv');
-    response.setHeader('Content-Disposition', 'attachment; filename="audit-logs.csv"');
+    response.setHeader(
+      'Content-Disposition',
+      'attachment; filename="audit-logs.csv"',
+    );
 
     const csvStream = csv.format({ headers: true });
     csvStream.pipe(response);
@@ -808,7 +891,9 @@ export class AdminService {
       .orderBy('audit_log.createdAt', 'ASC');
 
     if (from) {
-      queryBuilder.andWhere('audit_log.createdAt >= :from', { from: new Date(from) });
+      queryBuilder.andWhere('audit_log.createdAt >= :from', {
+        from: new Date(from),
+      });
     }
     if (to) {
       queryBuilder.andWhere('audit_log.createdAt <= :to', { to: new Date(to) });
@@ -818,7 +903,9 @@ export class AdminService {
       const queryStream = await queryBuilder.stream();
       for await (const row of queryStream) {
         csvStream.write({
-          createdAt: row.audit_log_createdAt ? new Date(row.audit_log_createdAt).toISOString() : '',
+          createdAt: row.audit_log_createdAt
+            ? new Date(row.audit_log_createdAt).toISOString()
+            : '',
           actorId: row.audit_log_actorId || '',
           action: row.audit_log_action || '',
           resourceType: row.audit_log_resourceType || '',
@@ -828,7 +915,10 @@ export class AdminService {
         });
       }
     } catch (err: any) {
-      this.logger.error(`Error streaming audit logs CSV: ${err.message}`, err.stack);
+      this.logger.error(
+        `Error streaming audit logs CSV: ${err.message}`,
+        err.stack,
+      );
     } finally {
       csvStream.end();
     }

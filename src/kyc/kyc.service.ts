@@ -2,9 +2,9 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   Logger,
   Inject,
-  Optional,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -14,7 +14,6 @@ import { User, UserKycTier } from '../users/user.entity';
 import {
   Notification,
   NotificationType,
-  NotificationStatus,
 } from '../notifications/entities/notification.entity';
 import { FirebaseService } from '../firebase/firebase.service';
 import { WebhookService } from '../webhooks/services/webhook.service';
@@ -25,6 +24,7 @@ import {
 import { scanBuffer } from '../common/helpers/virus-scanner.helper';
 import { validateSelfieVideo } from '../common/helpers/video-duration-scanner.helper';
 import { SanctionsService } from '../sanctions/sanctions.service';
+import { ScreeningStatus } from '../sanctions/entities/kyc-screening.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
@@ -53,8 +53,7 @@ export class KycService {
     @Inject(STORAGE_SERVICE_TOKEN)
     private readonly storageService: StorageService,
     private readonly activityFeedService: UnifiedActivityFeedService,
-    @Optional()
-    private readonly sanctionsService?: SanctionsService,
+    private readonly sanctionsService: SanctionsService,
   ) {}
 
   async applyForKyc(
@@ -65,6 +64,16 @@ export class KycService {
     const user = await this.userRepository.findOne({ where: { id: userId } });
     if (!user) {
       throw new NotFoundException('User not found');
+    }
+
+    // Reject an unusable tier before a single file is uploaded.
+    if (
+      targetTier !== UserKycTier.STANDARD &&
+      targetTier !== UserKycTier.ENHANCED
+    ) {
+      throw new BadRequestException(
+        'targetTier must be either STANDARD or ENHANCED.',
+      );
     }
 
     if (user.kycTier === UserKycTier.NONE) {
@@ -208,6 +217,33 @@ export class KycService {
         );
       }
 
+      // The tier belongs to the stored application, not to this request: a
+      // STANDARD application must not be able to swap in ENHANCED documents and
+      // be approved for a tier it never proved.
+      if (targetTier !== existingKyc.targetTier) {
+        throw new BadRequestException(
+          `This application was submitted for ${existingKyc.targetTier} and must be resubmitted for that tier.`,
+        );
+      }
+
+      const applicant = await manager.findOne(User, { where: { id: userId } });
+      if (
+        existingKyc.targetTier === UserKycTier.STANDARD &&
+        applicant?.kycTier !== UserKycTier.BASIC
+      ) {
+        throw new BadRequestException(
+          'STANDARD tier requires BASIC tier first. Please verify your email.',
+        );
+      }
+      if (
+        existingKyc.targetTier === UserKycTier.ENHANCED &&
+        applicant?.kycTier !== UserKycTier.STANDARD
+      ) {
+        throw new BadRequestException(
+          'ENHANCED tier requires STANDARD tier first. Please apply for STANDARD first.',
+        );
+      }
+
       const documents: Record<string, { s3Key: string; mimeType: string }> = {};
       const storagePath = `kyc/${userId}`;
 
@@ -284,7 +320,9 @@ export class KycService {
       }
 
       existingKyc.status = KycStatus.PENDING;
-      existingKyc.documents = documents;
+      // Merge instead of replace: a resubmission must never drop the documents
+      // an approval for the stored tier relies on (ID and selfie).
+      existingKyc.documents = { ...existingKyc.documents, ...documents };
       existingKyc.rejectionReason = null;
       existingKyc.reviewedBy = null;
       existingKyc.reviewedAt = null;
@@ -298,6 +336,33 @@ export class KycService {
         targetTier: existingKyc.targetTier,
       };
     });
+  }
+
+  /**
+   * Short-lived signed URLs for every document stored on an application, so a
+   * reviewer can open the files without a route that builds a filesystem path
+   * out of user-supplied parameters.
+   */
+  async getDocumentUrls(applicationId: string) {
+    const application = await this.kycRepository.findOne({
+      where: { id: applicationId },
+    });
+
+    if (!application) {
+      throw new NotFoundException('KYC application not found');
+    }
+
+    const documents = await Promise.all(
+      Object.entries(application.documents ?? {}).map(
+        async ([type, document]) => ({
+          type,
+          mimeType: document.mimeType,
+          url: await this.storageService.getSignedUrl(document.s3Key, 300),
+        }),
+      ),
+    );
+
+    return { applicationId, documents };
   }
 
   async getKycStatus(userId: string) {
@@ -422,6 +487,25 @@ export class KycService {
       const user = await manager.findOne(User, { where: { id: kyc.userId } });
       if (!user) throw new NotFoundException('User not found');
 
+      // Screen before the tier is granted: a sanctions hit has to block the
+      // approval instead of being recorded after the user already has access.
+      const screening = await this.sanctionsService.screenUser(user.id);
+      if (screening?.status === ScreeningStatus.WARNING) {
+        throw new ConflictException(
+          'Approval refused: this applicant requires manual sanctions review.',
+        );
+      }
+      if (screening?.status === ScreeningStatus.ERROR) {
+        throw new ConflictException(
+          'Approval refused: sanctions screening could not be completed.',
+        );
+      }
+      if (screening?.status !== ScreeningStatus.CLEAR) {
+        throw new ConflictException(
+          'Approval refused: this applicant is not cleared by sanctions screening.',
+        );
+      }
+
       kyc.status = KycStatus.APPROVED;
       kyc.reviewedBy = reviewerId;
       kyc.reviewedAt = new Date();
@@ -433,12 +517,12 @@ export class KycService {
 
       const notificationPayload: any = {
         userId: user.id,
-        type: NotificationType.SYSTEM,
+        type: NotificationType.SECURITY_ALERT,
         title: 'KYC Approved',
-        message: `Your identity verification for ${kyc.targetTier} tier has been approved.`,
-        status: NotificationStatus.UNREAD,
-        relatedId: kyc.id,
-        metadata: {
+        body: `Your identity verification for ${kyc.targetTier} tier has been approved.`,
+        isRead: false,
+        data: {
+          relatedId: kyc.id,
           entity: 'KYC',
           kycStatus: 'approved',
           tier: kyc.targetTier,
@@ -475,15 +559,14 @@ export class KycService {
         );
 
       this.activityFeedService
-        .append(kyc.userId, ActivityFeedType.KYC_DECISION, kyc.id, 'KYCApplication')
+        .append(
+          kyc.userId,
+          ActivityFeedType.KYC_DECISION,
+          kyc.id,
+          'KYCApplication',
+        )
         .catch((err: Error) =>
           this.logger.error(`Failed to append KYC activity: ${err.message}`),
-        );
-
-      this.sanctionsService
-        ?.screenUser(user.id)
-        .catch((err: Error) =>
-          this.logger.error(`Sanctions screening failed: ${err.message}`),
         );
 
       return { message: 'KYC approved successfully' };
@@ -528,15 +611,19 @@ export class KycService {
 
       const notificationPayload: any = {
         userId: user.id,
-        type: NotificationType.SYSTEM,
+        type: NotificationType.SECURITY_ALERT,
         title:
           newStatus === KycStatus.RESUBMISSION_REQUIRED
             ? 'KYC Resubmission Required'
             : 'KYC Rejected',
-        message: notificationMessage,
-        status: NotificationStatus.UNREAD,
-        relatedId: kyc.id,
-        metadata: { entity: 'KYC', kycStatus: newStatus, reason },
+        body: notificationMessage,
+        isRead: false,
+        data: {
+          relatedId: kyc.id,
+          entity: 'KYC',
+          kycStatus: newStatus,
+          reason,
+        },
       };
       await manager.save(Notification, notificationPayload);
 
@@ -544,8 +631,8 @@ export class KycService {
         this.firebaseService
           .sendToTokens(
             user.fcmTokens,
-            notificationPayload.title!,
-            notificationPayload.message!,
+            notificationPayload.title,
+            notificationPayload.message,
             { entity: 'KYC', kycStatus: newStatus.toLowerCase() },
             {
               notificationId: notificationPayload.id ?? '',
@@ -573,7 +660,12 @@ export class KycService {
         );
 
       this.activityFeedService
-        .append(kyc.userId, ActivityFeedType.KYC_DECISION, kyc.id, 'KYCApplication')
+        .append(
+          kyc.userId,
+          ActivityFeedType.KYC_DECISION,
+          kyc.id,
+          'KYCApplication',
+        )
         .catch((err: Error) =>
           this.logger.error(`Failed to append KYC activity: ${err.message}`),
         );

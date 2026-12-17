@@ -1,6 +1,8 @@
 import { Injectable, Logger, Scope } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Repository } from 'typeorm';
+import Decimal from 'decimal.js';
+import { BalanceService } from '../balances/balance.service';
 import * as os from 'os';
 import {
   Transaction,
@@ -12,6 +14,7 @@ import { TransactionsService } from '../transactions/services/transaction.servic
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
+import { AccountDeletionService } from '../users/services/account-deletion.service';
 import { CurrencyPairService } from '../currencies/services/currency-pair.service';
 import { LedgerVerificationService } from '../ledger/services/ledger-verification.service';
 import {
@@ -55,6 +58,7 @@ export class ScheduledJobsService {
     private readonly stellarService: StellarService,
     private readonly notificationsService: NotificationsService,
     private readonly usersService: UsersService,
+    private readonly accountDeletionService: AccountDeletionService,
     private readonly rateAlertsService: RateAlertsService,
     private readonly webhookService: WebhookService,
     private readonly dataSource: DataSource,
@@ -70,6 +74,7 @@ export class ScheduledJobsService {
     private readonly sanctionsService: SanctionsService,
     private readonly loansService: LoansService,
     private readonly vaultsService: VaultsService,
+    private readonly balanceService: BalanceService,
   ) {
     // Truncate hostname to 255 characters to match DB column constraint
     this.instanceId = os.hostname().substring(0, 255);
@@ -81,6 +86,27 @@ export class ScheduledJobsService {
   @Cron(CronExpression.EVERY_MINUTE)
   heartbeat(): void {
     this.logger.log('[Cron] Heartbeat OK');
+  }
+
+  /**
+   * Hard-deletes accounts whose GDPR erasure completed more than 30 days ago.
+   * performHardDelete existed but nothing ever called it, so the deletion the
+   * API promises never actually happened.
+   */
+  @Cron('0 3 * * *')
+  async hardDeleteErasuredAccounts(): Promise<void> {
+    try {
+      const result = await this.accountDeletionService.performHardDelete();
+      if (result.processed > 0) {
+        this.logger.log(
+          `[Scheduled Job] Hard-deleted ${result.deleted} of ${result.processed} completed erasure requests`,
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `[Scheduled Job] Hard delete failed: ${(error as Error).message}`,
+      );
+    }
   }
 
   /**
@@ -177,59 +203,9 @@ export class ScheduledJobsService {
    */
   @Cron(CronExpression.EVERY_5_MINUTES)
   async retryFailedTransactions(): Promise<void> {
-    this.logger.log('[Scheduled Job] Starting failed transaction retry');
-
-    try {
-      // Fetch transactions that failed in the last 24 hours
-      const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-
-      const failedTransactions = await this.transactionRepository.find({
-        where: {
-          status: TransactionStatus.FAILED,
-        },
-        relations: ['user'],
-      });
-
-      const recentFailedTxs = failedTransactions.filter(
-        (tx) => tx.updatedAt >= twentyFourHoursAgo && tx.txHash,
-      );
-
-      if (recentFailedTxs.length === 0) {
-        this.logger.log('[Scheduled Job] No failed transactions to retry');
-        return;
-      }
-
-      this.logger.log(
-        `[Scheduled Job] Found ${recentFailedTxs.length} failed transactions to retry`,
-      );
-
-      for (const transaction of recentFailedTxs) {
-        // Try to claim the transaction for retry
-        const claimed = await this.claimTransactionForRetry(transaction.id);
-        if (!claimed) {
-          continue;
-        }
-
-        try {
-          await this.retryTransaction(transaction);
-        } catch (error) {
-          this.logger.error(
-            `[Scheduled Job] Error retrying transaction ${transaction.id}:`,
-            error,
-          );
-        } finally {
-          // Clear the lock after processing (success or failure)
-          await this.clearTransactionLock(transaction.id);
-        }
-      }
-
-      this.logger.log('[Scheduled Job] Failed transaction retry completed');
-    } catch (error) {
-      this.logger.error(
-        '[Scheduled Job] Fatal error in failed transaction retry:',
-        error,
-      );
-    }
+    this.logger.log(
+      '[Scheduled Job] Skipping failed transaction retry: FAILED is terminal and must not be auto-promoted to SUCCESS',
+    );
   }
 
   /**
@@ -375,8 +351,9 @@ export class ScheduledJobsService {
     );
 
     try {
-      const count =
-        await this.analyticsService.recordBalanceSnapshotsForAllUsers();
+      const count = await (
+        this.analyticsService as any
+      ).recordBalanceSnapshotsForAllUsers();
       this.logger.log(
         `[Scheduled Job] Balance snapshots recorded for ${count} users`,
       );
@@ -427,236 +404,22 @@ export class ScheduledJobsService {
    */
   private async reconcileTransaction(transaction: Transaction): Promise<void> {
     this.logger.log(
-      `[Reconciliation] Processing transaction ${transaction.id} (hash: ${transaction.txHash})`,
+      `[Reconciliation] Processing transaction ${transaction.id} (hash: ${transaction.txHash ?? 'none'})`,
     );
 
-    if (!transaction.txHash) {
-      this.logger.warn(
-        `[Reconciliation] Transaction ${transaction.id} has no txHash, cannot verify`,
-      );
-      return;
-    }
-
     try {
-      // Verify transaction on Stellar
-      const verificationResult = await this.stellarService.verifyTransaction(
-        transaction.txHash,
+      await this.transactionsService.verifyTransaction(
+        transaction.id,
+        'system',
+        undefined,
+        'system',
       );
-
-      this.logger.log(
-        `[Reconciliation] Transaction ${transaction.id} verification result: ${verificationResult.status}`,
-      );
-
-      if (verificationResult.status === 'SUCCESS') {
-        await this.handleSuccessfulTransaction(transaction);
-      } else if (verificationResult.status === 'FAILED') {
-        await this.handleFailedTransaction(transaction);
-      } else {
-        // Still pending, do nothing
-        this.logger.debug(
-          `[Reconciliation] Transaction ${transaction.id} still pending on chain`,
-        );
-      }
     } catch (error) {
       this.logger.error(
         `[Reconciliation] Error verifying transaction ${transaction.id}:`,
         error,
       );
       // Don't update status, retry next time
-    }
-  }
-
-  /**
-   * Helper method to handle a successfully verified transaction
-   */
-  private async handleSuccessfulTransaction(
-    transaction: Transaction,
-  ): Promise<void> {
-    this.logger.log(
-      `[Reconciliation] Handling successful transaction ${transaction.id}`,
-    );
-
-    // Update transaction status
-    transaction.status = TransactionStatus.SUCCESS;
-    await this.transactionRepository.save(transaction);
-    await this.redisService.del('admin_stats');
-
-    this.taxQueue.add('process-transaction', { transactionId: transaction.id }).catch((e) =>
-      this.logger.error(`Failed to enqueue tax processing for reconciled transaction ${transaction.id}: ${e.message}`)
-    );
-
-    // Update user balance for deposits
-    if (transaction.type === TransactionType.DEPOSIT) {
-      try {
-        await this.updateUserBalance(
-          transaction.userId,
-          transaction.currency,
-          parseFloat(transaction.amount),
-        );
-
-        this.logger.log(
-          `[Reconciliation] User balance updated for deposit ${transaction.id}`,
-        );
-      } catch (error) {
-        this.logger.error(
-          `[Reconciliation] Error updating balance for deposit ${transaction.id}:`,
-          error,
-        );
-      }
-    }
-
-    // Create notification for user
-    try {
-      const notificationMessage =
-        transaction.type === TransactionType.DEPOSIT
-          ? `Your deposit of ${transaction.amount} ${transaction.currency} has been confirmed`
-          : `Your withdrawal of ${transaction.amount} ${transaction.currency} has been confirmed`;
-
-
-      await this.notificationsService.dispatch(
-        transaction.userId,
-        NotificationType.TRANSACTION,
-        `${transaction.type} Confirmed`,
-        notificationMessage,
-        {
-          transactionId: transaction.id,
-          type: transaction.type,
-          amount: transaction.amount.toString(),
-          currency: transaction.currency,
-          txHash: transaction.txHash,
-        },
-      );
-
-      this.logger.log(
-        `[Reconciliation] Notification created for transaction ${transaction.id}`,
-      );
-    } catch (error) {
-      this.logger.error(
-        `[Reconciliation] Error creating notification for transaction ${transaction.id}:`,
-        error,
-      );
-    }
-
-    // Dispatch Webhook
-    this.webhookService
-      .dispatch('transaction.completed', transaction, transaction.userId)
-      .catch((e) => this.logger.error(`Webhook dispatch failed: ${e.message}`));
-
-    // Enqueue AML compliance check
-    this.amlService
-      .enqueue(transaction.id)
-      .catch((e) => this.logger.error(`AML enqueue failed: ${e.message}`));
-  }
-
-  /**
-   * Helper method to handle a failed transaction
-   */
-  private async handleFailedTransaction(
-    transaction: Transaction,
-  ): Promise<void> {
-    this.logger.log(
-      `[Reconciliation] Handling failed transaction ${transaction.id}`,
-    );
-
-    // Update transaction status
-    transaction.status = TransactionStatus.FAILED;
-    transaction.failureReason =
-      'Transaction failed on blockchain during reconciliation';
-    await this.transactionRepository.save(transaction);
-
-    // Refund balance if withdrawal
-    if (transaction.type === TransactionType.WITHDRAW) {
-      try {
-        await this.updateUserBalance(
-          transaction.userId,
-          transaction.currency,
-          parseFloat(transaction.amount),
-        );
-
-        this.logger.log(
-          `[Reconciliation] User balance refunded for failed withdrawal ${transaction.id}`,
-        );
-      } catch (error) {
-        this.logger.error(
-          `[Reconciliation] Error refunding balance for withdrawal ${transaction.id}:`,
-          error,
-        );
-      }
-    }
-
-    // Create notification for user about failure
-    try {
-      const notificationMessage =
-        transaction.type === TransactionType.DEPOSIT
-          ? `Your deposit of ${transaction.amount} ${transaction.currency} failed`
-          : `Your withdrawal of ${transaction.amount} ${transaction.currency} failed`;
-
-      await this.notificationsService.dispatch(
-        transaction.userId,
-        NotificationType.TRANSACTION,
-        `${transaction.type} Failed`,
-        notificationMessage,
-        {
-          transactionId: transaction.id,
-          type: transaction.type,
-          amount: transaction.amount.toString(),
-          currency: transaction.currency,
-          failureReason: transaction.failureReason || 'unknown',
-        },
-      );
-
-      this.logger.log(
-        `[Reconciliation] Failure notification created for transaction ${transaction.id}`,
-      );
-    } catch (error) {
-      this.logger.error(
-        `[Reconciliation] Error creating failure notification for transaction ${transaction.id}:`,
-        error,
-      );
-    }
-
-    // Dispatch Webhook
-    this.webhookService
-      .dispatch('transaction.failed', transaction, transaction.userId)
-      .catch((e) => this.logger.error(`Webhook dispatch failed: ${e.message}`));
-  }
-
-  /**
-   * Helper method to retry a failed transaction
-   */
-  private async retryTransaction(transaction: Transaction): Promise<void> {
-    this.logger.log(
-      `[Retry] Attempting to re-verify failed transaction ${transaction.id}`,
-    );
-
-    if (!transaction.txHash) {
-      this.logger.warn(
-        `[Retry] Cannot retry transaction ${transaction.id} because it has no hash`,
-      );
-      return;
-    }
-
-    try {
-      const verificationResult = await this.stellarService.verifyTransaction(
-        transaction.txHash,
-      );
-
-      if (verificationResult.status === 'SUCCESS') {
-        this.logger.log(
-          `[Retry] Transaction ${transaction.id} was actually successful, updating status`,
-        );
-
-        transaction.status = TransactionStatus.SUCCESS;
-        await this.transactionRepository.save(transaction);
-
-        // Handle the successful transaction
-        await this.handleSuccessfulTransaction(transaction);
-      }
-    } catch (error) {
-      this.logger.error(
-        `[Retry] Error retrying transaction ${transaction.id}:`,
-        error,
-      );
     }
   }
 
@@ -702,6 +465,7 @@ export class ScheduledJobsService {
       },
       relations: ['user'],
       order: { createdAt: 'ASC' },
+      take: 100,
     });
   }
 
@@ -745,43 +509,27 @@ export class ScheduledJobsService {
   }
 
   /**
-   * Update user balance atomically
+   * Adjust a user balance atomically. Positive credits, negative debits
+   * (guarded against overdraw). Delegates to BalanceService so the check and
+   * the write are one statement, never a read-modify-write.
    */
   private async updateUserBalance(
     userId: string,
     currency: string,
-    amount: number,
+    amount: Decimal.Value,
   ): Promise<void> {
     this.logger.debug(
-      `[Balance Update] Updating balance for user ${userId}: +${amount} ${currency}`,
+      `[Balance Update] Updating balance for user ${userId}: ${amount.toString()} ${currency}`,
     );
 
-    const user = await this.usersService.findById(userId);
-
-    if (!user) {
-      throw new Error(`User ${userId} not found`);
-    }
-
-    // Initialize balances if not exists
-    if (!user.balances) {
-      user.balances = {};
-    }
-
-    const currentBalance = parseFloat(
-      user.balances[currency]?.toString() || '0',
+    const newBalance = await this.balanceService.applyDelta(
+      userId,
+      currency,
+      amount,
     );
-    const newBalance = currentBalance + amount;
-
-    if (newBalance < 0) {
-      throw new Error('Insufficient balance for this operation');
-    }
-
-    user.balances[currency] = newBalance;
-
-    await this.usersService.update(userId, { balances: user.balances });
 
     this.logger.debug(
-      `[Balance Update] Balance updated for user ${userId}: ${currentBalance} -> ${newBalance} ${currency}`,
+      `[Balance Update] Balance updated for user ${userId}: now ${newBalance} ${currency}`,
     );
   }
 
@@ -863,7 +611,7 @@ export class ScheduledJobsService {
       this.logger.error(
         '[Scheduled Job] Re-screening failed:',
         error instanceof Error ? error.message : String(error),
-        );
+      );
     }
   }
 
@@ -962,10 +710,7 @@ export class ScheduledJobsService {
       await this.vaultsService.processMaturity();
       this.logger.log('[Scheduled Job] Vault maturity check completed');
     } catch (error) {
-      this.logger.error(
-        '[Scheduled Job] Vault maturity check failed:',
-        error,
-      );
+      this.logger.error('[Scheduled Job] Vault maturity check failed:', error);
     }
   }
 
@@ -976,10 +721,7 @@ export class ScheduledJobsService {
       await this.vaultsService.processAutoDeposits();
       this.logger.log('[Scheduled Job] Vault auto-deposits completed');
     } catch (error) {
-      this.logger.error(
-        '[Scheduled Job] Vault auto-deposits failed:',
-        error,
-      );
+      this.logger.error('[Scheduled Job] Vault auto-deposits failed:', error);
     }
   }
 }

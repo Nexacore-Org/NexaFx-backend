@@ -1,4 +1,3 @@
-
 import {
   Entity,
   PrimaryGeneratedColumn,
@@ -21,15 +20,13 @@ export enum ExportFormat {
   XLSX = 'XLSX',
 }
 
-@Entity('report_export_jobs')
-}
-
 @Entity({ name: 'report_export_jobs' })
 export class ReportExportJob {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column({ name: 'user_id', type: 'uuid' })
+  @Column({ type: 'uuid' })
+  @Index('IDX_report_export_jobs_userId')
   userId: string;
 
   @Column({
@@ -37,36 +34,13 @@ export class ReportExportJob {
     enum: ExportJobStatus,
     default: ExportJobStatus.PENDING,
   })
+  @Index('IDX_report_export_jobs_status')
   status: ExportJobStatus;
 
   @Column({
     type: 'enum',
     enum: ExportFormat,
   })
-  format: ExportFormat;
-
-  @Column({ name: 'file_url', length: 500, nullable: true })
-  fileUrl: string | null;
-
-  @Column({ name: 'error_message', type: 'text', nullable: true })
-  errorMessage: string | null;
-
-  @CreateDateColumn({ name: 'created_at' })
-  createdAt: Date;
-
-  @UpdateDateColumn({ name: 'updated_at' })
-  updatedAt: Date;
-
-  @Column({ name: 'completed_at', type: 'timestamp', nullable: true })
-  @Column({ type: 'uuid' })
-  @Index()
-  userId: string;
-
-  @Column({ type: 'enum', enum: ExportJobStatus, default: ExportJobStatus.PENDING })
-  @Index()
-  status: ExportJobStatus;
-
-  @Column({ type: 'enum', enum: ExportFormat })
   format: ExportFormat;
 
   @Column({ type: 'timestamptz' })
@@ -77,6 +51,9 @@ export class ReportExportJob {
 
   @Column({ type: 'varchar', length: 255, nullable: true })
   filename: string | null;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  fileUrl: string | null;
 
   @Column({ type: 'varchar', length: 512, nullable: true })
   s3Url: string | null;

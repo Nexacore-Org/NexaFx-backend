@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsString,
   MinLength,
+  MaxLength,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { UserKycTier } from '../../users/user.entity';
@@ -14,10 +15,12 @@ export class RejectKycDto {
     description:
       'Reason for rejection. This will be sent to the user via email.',
     example: 'Document image is blurry. Please upload a clearer photo.',
+    maxLength: 255,
   })
   @IsString()
   @IsNotEmpty()
   @MinLength(5)
+  @MaxLength(255)
   reason: string;
 
   @ApiProperty({

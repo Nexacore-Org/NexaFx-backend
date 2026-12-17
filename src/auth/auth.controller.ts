@@ -1,4 +1,4 @@
-// OAuth feature implementation
+﻿// OAuth feature implementation
 import {
   Controller,
   Post,
@@ -6,10 +6,10 @@ import {
   Body,
   HttpCode,
   HttpStatus,
-  Request,
   Req,
   Res,
   UseGuards,
+  UseFilters,
   Version,
 } from '@nestjs/common';
 import { I18n, I18nContext } from 'nestjs-i18n';
@@ -18,12 +18,17 @@ import { ConfigService } from '@nestjs/config';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthService } from './auth.service';
+import { OAuthCodeService } from './oauth-code.service';
+import { ExchangeOauthCodeDto } from './dto/exchange-oauth-code.dto';
 import { Public } from './decorators/public.decorator';
+import { BlockDuringImpersonation } from '../common/guards/impersonation-restriction.guard';
+import { OAuthFailureFilter } from './filters/oauth-failure.filter';
 import {
   CurrentUser,
   CurrentUserPayload,
 } from './decorators/current-user.decorator';
 import { LoginDto } from './dto/login.dto';
+import { LogoutDto } from './dto/logout.dto';
 import { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
 import { VerifyTwoFactorDto } from './dto/verify-2fa.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -35,6 +40,7 @@ import { VerifyLoginOtpResponseDto } from './dto/signup-response.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { UnlinkOauthDto } from './dto/unlink-oauth.dto';
 import { SetPasswordDto } from './dto/set-password.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { Throttle } from '@nestjs/throttler';
 
 @ApiTags('Authentication')
@@ -43,6 +49,7 @@ export class AuthController {
   constructor(
     private readonly authService: AuthService,
     private readonly configService: ConfigService,
+    private readonly oauthCodeService: OAuthCodeService,
   ) {}
 
   @Public()
@@ -67,21 +74,42 @@ export class AuthController {
     },
   })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
-  async login(@Body() loginDto: LoginDto) {
-    return this.authService.login(loginDto);
+  async login(@Body() loginDto: LoginDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.login(loginDto, ipAddress, userAgent);
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
   @Version('2')
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Initiate login with email and password (v2)' })
   @ApiBody({ type: LoginDto })
-  async loginV2(@Body() loginDto: LoginDto, @I18n() i18n: I18nContext) {
-    return this.authService.loginV2(loginDto, i18n.lang);
+  async loginV2(
+    @Body() loginDto: LoginDto,
+    @I18n() i18n: I18nContext,
+    @Req() req: any,
+  ) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.loginV2(loginDto, i18n.lang, ipAddress, userAgent);
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
+  @Post('verify-login-otp')
   @Post('verify-login-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify login OTP and receive access tokens' })
@@ -94,11 +122,19 @@ export class AuthController {
   })
   @ApiResponse({ status: 401, description: 'Invalid or expired OTP' })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
-  async verifyLoginOtp(@Body() verifyDto: VerifyLoginOtpDto) {
-    return this.authService.verifyLoginOtp(verifyDto);
+  async verifyLoginOtp(@Body() verifyDto: VerifyLoginOtpDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.verifyLoginOtp(verifyDto, ipAddress, userAgent);
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_TWO_FACTOR_LIMIT ?? 5),
+    },
+  })
   @Post('verify-2fa')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -115,8 +151,13 @@ export class AuthController {
     status: 401,
     description: 'Invalid or expired 2FA token/code',
   })
-  async verifyTwoFactor(@Body() verifyDto: VerifyTwoFactorDto) {
-    return this.authService.verifyTwoFactor(verifyDto);
+  async verifyTwoFactor(
+    @Body() verifyDto: VerifyTwoFactorDto,
+    @Req() req: any,
+  ) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.verifyTwoFactor(verifyDto, ipAddress, userAgent);
   }
 
   @Public()
@@ -141,8 +182,12 @@ export class AuthController {
     },
   })
   @ApiResponse({ status: 400, description: 'Invalid request body' })
-  async forgotPassword(@Body() forgotDto: ForgotPasswordDto) {
-    return this.authService.forgotPassword(forgotDto);
+  async forgotPassword(@Body() forgotDto: ForgotPasswordDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    const ipAddress = req.ip || req.connection?.remoteAddress;
+    const userAgent = req.get('User-Agent');
+    return this.authService.forgotPassword(forgotDto, ipAddress, userAgent);
   }
 
   @Public()
@@ -175,7 +220,7 @@ export class AuthController {
   @ApiResponse({
     status: 400,
     description:
-      'Validation failed — one or more fields are missing or invalid. ' +
+      'Validation failed â€” one or more fields are missing or invalid. ' +
       'The response body contains an `errors` array with per-field messages.',
     schema: {
       type: 'object',
@@ -199,11 +244,14 @@ export class AuthController {
     status: 401,
     description: 'Invalid or expired OTP, or account not found',
   })
-  async resetPassword(@Body() resetDto: ResetPasswordDto) {
-    return this.authService.resetPassword(resetDto);
+  async resetPassword(@Body() resetDto: ResetPasswordDto, @Req() req: any) {
+    const ipAddress = req.ip || req.connection?.remoteAddress || null;
+    const userAgent = req.get('User-Agent') || null;
+    return this.authService.resetPassword(resetDto, ipAddress, userAgent);
   }
 
   @Post('change-password')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Change password for authenticated user' })
   @ApiBody({ type: ChangePasswordDto })
@@ -216,17 +264,27 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
+  @Post('refresh')
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Refresh access token' })
+  @ApiOperation({
+    summary: 'Rotate the refresh token and issue a new token pair',
+  })
   @ApiBody({ type: RefreshTokenDto })
   @ApiResponse({
     status: 200,
-    description: 'New access token issued',
+    description: 'Presented refresh token revoked and a new pair issued',
     schema: {
       type: 'object',
       properties: {
         accessToken: { type: 'string' },
+        refreshToken: { type: 'string' },
         expiresIn: { type: 'number' },
       },
     },
@@ -266,6 +324,13 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
+  @Post('verify-signup-otp')
   @Post('verify-signup-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify signup OTP and complete registration' })
@@ -285,6 +350,13 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
+  @Post('resend-signup-otp')
   @Post('resend-signup-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Resend signup verification OTP' })
@@ -318,13 +390,21 @@ export class AuthController {
     },
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  async logout(@Req() req: any) {
+  @ApiResponse({
+    status: 401,
+    description: 'Refresh token unknown or not owned by the caller',
+  })
+  async logout(@Req() req: any, @Body() dto: LogoutDto) {
     const userId = req.user.userId;
-    const tokenId = req.user.jti; // JWT ID
     const ipAddress = req.ip || req.connection.remoteAddress;
     const userAgent = req.get('User-Agent');
 
-    return this.authService.logout(userId, tokenId, ipAddress, userAgent);
+    return this.authService.logout(
+      userId,
+      dto.refreshToken,
+      ipAddress,
+      userAgent,
+    );
   }
 
   @Post('logout-all')
@@ -346,9 +426,50 @@ export class AuthController {
     const ipAddress = req.ip || req.connection.remoteAddress;
     const userAgent = req.get('User-Agent');
 
-    return this.authService.logoutAllDevices(userId, ipAddress, userAgent);
+    await this.authService.logoutAllDevices(userId, ipAddress, userAgent);
+    return { message: 'Logged out from all devices successfully' };
   }
 
+  /** Completes an OAuth callback and redirects with a one-time code, never a token. */
+  private async completeOauthRedirect(
+    result: any,
+    res: Response,
+  ): Promise<void> {
+    const failureUrl = this.configService.get<string>(
+      'OAUTH_FAILURE_REDIRECT',
+      'http://localhost:3001/login?error=oauth_failed',
+    );
+
+    if (result?.error) {
+      res.redirect(failureUrl);
+      return;
+    }
+
+    try {
+      const login = await this.authService.completeOAuthLogin(result.user.id);
+      const code = await this.oauthCodeService.issue({
+        userId: result.user.id,
+        requiresTwoFactor: login.requiresTwoFactor,
+        isNew: Boolean(result.isNew),
+      });
+
+      const redirectUrl = new URL(
+        this.configService.get<string>(
+          'OAUTH_SUCCESS_REDIRECT',
+          'http://localhost:3001/auth/callback',
+        ),
+      );
+      redirectUrl.searchParams.set('code', code);
+      redirectUrl.searchParams.set('isNew', String(Boolean(result.isNew)));
+      if (login.requiresTwoFactor) {
+        redirectUrl.searchParams.set('requiresTwoFactor', 'true');
+      }
+
+      res.redirect(redirectUrl.toString());
+    } catch (error) {
+      res.redirect(failureUrl);
+    }
+  }
   @Public()
   @Get('google')
   @UseGuards(AuthGuard('google'))
@@ -358,31 +479,13 @@ export class AuthController {
   @Public()
   @Get('google/callback')
   @UseGuards(AuthGuard('google'))
+  @UseFilters(OAuthFailureFilter)
   @ApiOperation({ summary: 'Google OAuth callback handler' })
-  async googleAuthCallback(@Req() req: any, @Res() res: Response) {
-    const result = req.user;
-    if (result?.error) {
-      return res.redirect(
-        this.configService.get<string>(
-          'OAUTH_FAILURE_REDIRECT',
-          'http://localhost:3001/login?error=oauth_failed',
-        ),
-      );
-    }
-
-    const tokens = await this.authService.issueFullAccessToken(result.user.id);
-    const redirectUrl = new URL(
-      this.configService.get<string>(
-        'OAUTH_SUCCESS_REDIRECT',
-        'http://localhost:3001/auth/callback',
-      ),
-    );
-    redirectUrl.searchParams.set('accessToken', tokens.accessToken);
-    redirectUrl.searchParams.set('refreshToken', tokens.refreshToken);
-    redirectUrl.searchParams.set('expiresIn', String(tokens.expiresIn));
-    redirectUrl.searchParams.set('isNew', String(result.isNew));
-
-    return res.redirect(redirectUrl.toString());
+  async googleAuthCallback(
+    @Req() req: any,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.completeOauthRedirect(req.user, res);
   }
 
   @Public()
@@ -394,39 +497,46 @@ export class AuthController {
   @Public()
   @Get('github/callback')
   @UseGuards(AuthGuard('github'))
+  @UseFilters(OAuthFailureFilter)
   @ApiOperation({ summary: 'GitHub OAuth callback handler' })
-  async githubAuthCallback(@Req() req: any, @Res() res: Response) {
-    const result = req.user;
-    if (result?.error) {
-      return res.redirect(
-        this.configService.get<string>(
-          'OAUTH_FAILURE_REDIRECT',
-          'http://localhost:3001/login?error=oauth_failed',
-        ),
-      );
-    }
+  async githubAuthCallback(
+    @Req() req: any,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.completeOauthRedirect(req.user, res);
+  }
 
-    const tokens = await this.authService.issueFullAccessToken(result.user.id);
-    const redirectUrl = new URL(
-      this.configService.get<string>(
-        'OAUTH_SUCCESS_REDIRECT',
-        'http://localhost:3001/auth/callback',
-      ),
-    );
-    redirectUrl.searchParams.set('accessToken', tokens.accessToken);
-    redirectUrl.searchParams.set('refreshToken', tokens.refreshToken);
-    redirectUrl.searchParams.set('expiresIn', String(tokens.expiresIn));
-    redirectUrl.searchParams.set('isNew', String(result.isNew));
-
-    return res.redirect(redirectUrl.toString());
+  @Public()
+  @Throttle({
+    default: {
+      ttl: 60 * 1000,
+      limit: Number(process.env.THROTTLE_AUTH_LIMIT ?? 5),
+    },
+  })
+  @Post('oauth/exchange')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Exchange a one-time OAuth authorisation code for tokens',
+  })
+  @ApiResponse({ status: 200, description: 'Tokens issued' })
+  @ApiResponse({
+    status: 401,
+    description: 'Code unknown, expired or already used',
+  })
+  async exchangeOauthCode(@Body() dto: ExchangeOauthCodeDto) {
+    return this.authService.exchangeOauthCode(dto.code);
   }
 
   @Post('oauth/unlink')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Unlink an OAuth provider from your account' })
   @ApiBody({ type: UnlinkOauthDto })
   @ApiResponse({ status: 200, description: 'OAuth account unlinked' })
-  @ApiResponse({ status: 422, description: 'Cannot unlink — no password set' })
+  @ApiResponse({
+    status: 422,
+    description: 'Cannot unlink â€” no password set',
+  })
   async unlinkOauth(@Req() req: any, @Body() dto: UnlinkOauthDto) {
     const userId = req.user.userId;
     await this.authService.unlinkOAuth(userId, dto.provider);
@@ -434,6 +544,7 @@ export class AuthController {
   }
 
   @Post('set-password')
+  @BlockDuringImpersonation()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Set a password for OAuth-only accounts' })
   @ApiBody({ type: SetPasswordDto })
@@ -441,7 +552,15 @@ export class AuthController {
   @ApiResponse({ status: 400, description: 'User already has a password' })
   async setPassword(@Req() req: any, @Body() dto: SetPasswordDto) {
     const userId = req.user.userId;
-    await this.authService.setPassword(userId, dto.newPassword);
+    const ipAddress = req.ip || req.connection?.remoteAddress;
+    const userAgent = req.get('User-Agent');
+    await this.authService.setPassword(
+      userId,
+      dto.newPassword,
+      dto.otp,
+      ipAddress,
+      userAgent,
+    );
     return {
       message:
         'Password set successfully. You can now log in with your email and password.',

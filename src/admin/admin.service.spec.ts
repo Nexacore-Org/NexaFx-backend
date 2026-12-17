@@ -1,6 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
+import {
+  MigrationSnapshot,
+  SnapshotStatus,
+} from '../database/entities/migration-snapshot.entity';
 import { AdminService } from './admin.service';
 import { User, UserRole } from '../users/user.entity';
 import {
@@ -13,17 +17,24 @@ import { DataRequest } from '../users/entities/data-request.entity';
 import { KycRecord } from '../kyc/entities/kyc.entity';
 import { RateAlert } from '../rate-alerts/entities/rate-alert.entity';
 import { AuditLog } from '../audit-logs/entities/audit-log.entity';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { UserQueryDto } from './dto/user-query.dto';
 import { OverrideTransactionDto } from './dto/override-transaction.dto';
 import { TransactionLimitService } from '../transactions/services/transaction-limit.service';
 import { BackupManifestService } from './services/backup-manifest.service';
+import { TransactionsService } from '../transactions/services/transaction.service';
 
 describe('AdminService', () => {
   let service: AdminService;
   let userRepository: Repository<User>;
   let transactionRepository: Repository<Transaction>;
   let auditLogsService: AuditLogsService;
+  let transactionsService: { updateTransactionStatus: jest.Mock };
 
   const mockUser: User = {
     id: 'user-123',
@@ -174,6 +185,15 @@ describe('AdminService', () => {
             listRecentManifests: jest.fn(),
           },
         },
+        {
+          provide: TransactionsService,
+          useValue: { updateTransactionStatus: jest.fn() },
+        },
+        {
+          provide: getRepositoryToken(MigrationSnapshot),
+          useValue: { find: jest.fn().mockResolvedValue([]) },
+        },
+        { provide: DataSource, useValue: { query: jest.fn() } },
       ],
     }).compile();
 
@@ -183,6 +203,7 @@ describe('AdminService', () => {
       getRepositoryToken(Transaction),
     );
     auditLogsService = module.get<AuditLogsService>(AuditLogsService);
+    transactionsService = module.get(TransactionsService);
   });
 
   describe('unsuspendUser', () => {
@@ -394,108 +415,55 @@ describe('AdminService', () => {
   });
 
   describe('overrideTransactionStatus', () => {
-    const mockTransaction: Transaction = {
+    // The admin override has no status logic of its own. It delegates to
+    // TransactionsService.updateTransactionStatus, which enforces the
+    // transition table and applies balance and ledger effects atomically.
+    const updated = {
       id: 'tx-override-test',
       userId: 'user-123',
-      type: TransactionType.DEPOSIT,
-      amount: '100.00',
-      currency: 'USD',
-      status: TransactionStatus.PENDING,
-      toCurrency: null,
-      toAmount: null,
-      metadata: null,
-      processingLockedAt: null,
-      processingLockedBy: null,
+      status: TransactionStatus.SUCCESS,
     } as Transaction;
 
     beforeEach(() => {
       jest.clearAllMocks();
     });
 
-    it('should override transaction status to SUCCESS with reason', async () => {
-      const overrideDto: OverrideTransactionDto = {
-        status: TransactionStatus.SUCCESS,
-        reason: 'Manual verification completed',
-      };
+    it.each([
+      [TransactionStatus.SUCCESS, 'Manual verification completed'],
+      [TransactionStatus.FAILED, 'Blockchain confirmation timeout'],
+      [TransactionStatus.CANCELLED, 'User request after support ticket'],
+    ])(
+      'delegates an override to %s to the transactions service',
+      async (status, reason) => {
+        const overrideDto: OverrideTransactionDto = { status, reason };
+        transactionsService.updateTransactionStatus.mockResolvedValue({
+          ...updated,
+          status,
+        });
 
-      jest
-        .spyOn(transactionRepository, 'findOne')
-        .mockResolvedValue(mockTransaction);
-      jest.spyOn(transactionRepository, 'save').mockResolvedValue({
-        ...mockTransaction,
-        status: TransactionStatus.SUCCESS,
-        failureReason: 'Manual verification completed',
-      });
+        const result = await service.overrideTransactionStatus(
+          'tx-override-test',
+          overrideDto,
+          'admin-123',
+          '203.0.113.9',
+          'jest-agent',
+        );
 
-      const result = await service.overrideTransactionStatus(
-        'tx-override-test',
-        overrideDto,
-        'admin-123',
-      );
-
-      expect(result.status).toBe(TransactionStatus.SUCCESS);
-      expect(result.failureReason).toBe('Manual verification completed');
-      expect(auditLogsService.logTransactionEvent).toHaveBeenCalledWith(
-        'user-123',
-        expect.any(String),
-        'tx-override-test',
-        expect.objectContaining({
-          oldStatus: TransactionStatus.PENDING,
-          newStatus: TransactionStatus.SUCCESS,
-          updatedBy: 'admin-123',
-          reason: 'Manual verification completed',
-          adminOverride: true,
-        }),
-      );
-    });
-
-    it('should override transaction status to FAILED with reason', async () => {
-      const overrideDto: OverrideTransactionDto = {
-        status: TransactionStatus.FAILED,
-        reason: 'Blockchain confirmation timeout',
-      };
-
-      jest
-        .spyOn(transactionRepository, 'findOne')
-        .mockResolvedValue(mockTransaction);
-      jest.spyOn(transactionRepository, 'save').mockResolvedValue({
-        ...mockTransaction,
-        status: TransactionStatus.FAILED,
-        failureReason: 'Blockchain confirmation timeout',
-      });
-
-      const result = await service.overrideTransactionStatus(
-        'tx-override-test',
-        overrideDto,
-        'admin-123',
-      );
-
-      expect(result.status).toBe(TransactionStatus.FAILED);
-    });
-
-    it('should override transaction status to CANCELLED with reason', async () => {
-      const overrideDto: OverrideTransactionDto = {
-        status: TransactionStatus.CANCELLED,
-        reason: 'User request after support ticket',
-      };
-
-      jest
-        .spyOn(transactionRepository, 'findOne')
-        .mockResolvedValue(mockTransaction);
-      jest.spyOn(transactionRepository, 'save').mockResolvedValue({
-        ...mockTransaction,
-        status: TransactionStatus.CANCELLED,
-        failureReason: 'User request after support ticket',
-      });
-
-      const result = await service.overrideTransactionStatus(
-        'tx-override-test',
-        overrideDto,
-        'admin-123',
-      );
-
-      expect(result.status).toBe(TransactionStatus.CANCELLED);
-    });
+        expect(result.status).toBe(status);
+        expect(
+          transactionsService.updateTransactionStatus,
+        ).toHaveBeenCalledWith(
+          'tx-override-test',
+          status,
+          'admin-123',
+          reason,
+          '203.0.113.9',
+          'jest-agent',
+        );
+        // No second, unguarded write path in the admin service.
+        expect(transactionRepository.save).not.toHaveBeenCalled();
+      },
+    );
 
     it('should throw BadRequestException when trying to override to PENDING', async () => {
       const overrideDto: OverrideTransactionDto = {
@@ -509,59 +477,66 @@ describe('AdminService', () => {
           overrideDto,
           'admin-123',
         ),
-      ).rejects.toThrow(BadRequestException);
-
-      await expect(
-        service.overrideTransactionStatus(
-          'tx-override-test',
-          overrideDto,
-          'admin-123',
-        ),
       ).rejects.toThrow(
         'Admin override cannot set status to PENDING. Only SUCCESS, FAILED, or CANCELLED are allowed.',
       );
 
-      expect(transactionRepository.findOne).not.toHaveBeenCalled();
-      expect(auditLogsService.logTransactionEvent).not.toHaveBeenCalled();
+      expect(
+        transactionsService.updateTransactionStatus,
+      ).not.toHaveBeenCalled();
     });
 
-    it('should throw NotFoundException when transaction does not exist', async () => {
-      const overrideDto: OverrideTransactionDto = {
-        status: TransactionStatus.SUCCESS,
-        reason: 'Manual override',
-      };
+    it('propagates the 409 for an illegal transition', async () => {
+      transactionsService.updateTransactionStatus.mockRejectedValue(
+        new ConflictException('Illegal status transition FAILED to SUCCESS'),
+      );
 
-      jest.spyOn(transactionRepository, 'findOne').mockResolvedValue(null);
+      await expect(
+        service.overrideTransactionStatus(
+          'tx-override-test',
+          { status: TransactionStatus.SUCCESS, reason: 'Manual override' },
+          'admin-123',
+        ),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('propagates NotFound when the transaction does not exist', async () => {
+      transactionsService.updateTransactionStatus.mockRejectedValue(
+        new NotFoundException('Transaction not found'),
+      );
 
       await expect(
         service.overrideTransactionStatus(
           'tx-nonexistent',
-          overrideDto,
+          { status: TransactionStatus.SUCCESS, reason: 'Manual override' },
           'admin-123',
         ),
-      ).rejects.toThrow(NotFoundException);
-
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
   describe('getStats', () => {
     it('should calculate stats correctly', async () => {
       jest.spyOn(service['userRepository'], 'count').mockResolvedValue(100);
-      jest.spyOn(service['transactionRepository'], 'count').mockResolvedValue(500);
+      jest
+        .spyOn(service['transactionRepository'], 'count')
+        .mockResolvedValue(500);
       jest.spyOn(service['kycRepository'], 'count').mockResolvedValue(5);
       jest.spyOn(service['rateAlertRepository'], 'count').mockResolvedValue(20);
 
-      jest.spyOn(service['transactionRepository'], 'createQueryBuilder').mockReturnValue({
-        select: jest.fn().mockReturnThis(),
-        addSelect: jest.fn().mockReturnThis(),
-        where: jest.fn().mockReturnThis(),
-        andWhere: jest.fn().mockReturnThis(),
-        groupBy: jest.fn().mockReturnThis(),
-        getRawMany: jest.fn().mockResolvedValue([
-          { currency: 'NGN', volume: '500000.00' },
-          { currency: 'USD', volume: '1000.00' },
-        ]),
-      } as any);
+      jest
+        .spyOn(service['transactionRepository'], 'createQueryBuilder')
+        .mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          addSelect: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          groupBy: jest.fn().mockReturnThis(),
+          getRawMany: jest.fn().mockResolvedValue([
+            { currency: 'NGN', volume: '500000.00' },
+            { currency: 'USD', volume: '1000.00' },
+          ]),
+        } as any);
 
       const stats = await service.getStats();
 
@@ -580,9 +555,16 @@ describe('AdminService', () => {
   describe('getAdminAuditLogs', () => {
     it('should call auditLogsService.getPrivilegedLogs', async () => {
       const mockResult = { logs: [], pagination: { total: 0 } };
-      jest.spyOn(auditLogsService, 'getPrivilegedLogs').mockResolvedValue(mockResult as any);
+      jest
+        .spyOn(auditLogsService, 'getPrivilegedLogs')
+        .mockResolvedValue(mockResult as any);
 
-      const filters = { actorId: 'user-1', action: 'login', page: 1, limit: 10 };
+      const filters = {
+        actorId: 'user-1',
+        action: 'login',
+        page: 1,
+        limit: 10,
+      };
       const result = await service.getAdminAuditLogs(filters);
 
       expect(result).toBe(mockResult);
@@ -616,16 +598,26 @@ describe('AdminService', () => {
         };
       })();
 
-      jest.spyOn(service['auditLogRepository'], 'createQueryBuilder').mockReturnValue({
-        orderBy: jest.fn().mockReturnThis(),
-        andWhere: jest.fn().mockReturnThis(),
-        stream: jest.fn().mockResolvedValue(mockQueryStream),
-      } as any);
+      jest
+        .spyOn(service['auditLogRepository'], 'createQueryBuilder')
+        .mockReturnValue({
+          orderBy: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          stream: jest.fn().mockResolvedValue(mockQueryStream),
+        } as any);
 
-      await service.streamAuditLogsCsv(mockResponse, { from: '2026-06-24', to: '2026-06-25' });
+      await service.streamAuditLogsCsv(mockResponse, {
+        from: '2026-06-24',
+        to: '2026-06-25',
+      });
 
-      expect(mockResponse.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv');
-      expect(service['auditLogRepository'].createQueryBuilder).toHaveBeenCalled();
+      expect(mockResponse.setHeader).toHaveBeenCalledWith(
+        'Content-Type',
+        'text/csv',
+      );
+      expect(
+        service['auditLogRepository'].createQueryBuilder,
+      ).toHaveBeenCalled();
     });
   });
 
@@ -635,7 +627,9 @@ describe('AdminService', () => {
   describe('getMigrationHistory', () => {
     it('should return empty applied migrations and empty snapshots when neither exist', async () => {
       jest.spyOn(service['dataSource'], 'query').mockResolvedValue([]);
-      jest.spyOn(service['migrationSnapshotRepository'], 'find').mockResolvedValue([]);
+      jest
+        .spyOn(service['migrationSnapshotRepository'], 'find')
+        .mockResolvedValue([]);
 
       const result = await service.getMigrationHistory();
 
@@ -647,16 +641,30 @@ describe('AdminService', () => {
 
     it('should return applied migrations from the TypeORM migrations table', async () => {
       const mockMigrations = [
-        { id: 1, timestamp: '1760000000000', name: 'CreateNotificationPreferences1760000000000' },
-        { id: 2, timestamp: '1761000000000', name: 'AddKycTierAndTransactionLimits1761000000000' },
+        {
+          id: 1,
+          timestamp: '1760000000000',
+          name: 'CreateNotificationPreferences1760000000000',
+        },
+        {
+          id: 2,
+          timestamp: '1761000000000',
+          name: 'AddKycTierAndTransactionLimits1761000000000',
+        },
       ];
-      jest.spyOn(service['dataSource'], 'query').mockResolvedValue(mockMigrations);
-      jest.spyOn(service['migrationSnapshotRepository'], 'find').mockResolvedValue([]);
+      jest
+        .spyOn(service['dataSource'], 'query')
+        .mockResolvedValue(mockMigrations);
+      jest
+        .spyOn(service['migrationSnapshotRepository'], 'find')
+        .mockResolvedValue([]);
 
       const result = await service.getMigrationHistory();
 
       expect(result.appliedMigrations).toHaveLength(2);
-      expect(result.appliedMigrations[0].name).toBe('CreateNotificationPreferences1760000000000');
+      expect(result.appliedMigrations[0].name).toBe(
+        'CreateNotificationPreferences1760000000000',
+      );
       expect(result.summary.totalApplied).toBe(2);
     });
 
@@ -664,11 +672,40 @@ describe('AdminService', () => {
       jest.spyOn(service['dataSource'], 'query').mockResolvedValue([]);
 
       const mockSnapshots: MigrationSnapshot[] = [
-        { id: 'snap-1', environment: 'staging', snapshotKey: 'key-1', migrationCount: 2, status: SnapshotStatus.APPLIED, appliedAt: new Date(), rolledBackAt: null, takenAt: new Date() },
-        { id: 'snap-2', environment: 'production', snapshotKey: 'key-2', migrationCount: 1, status: SnapshotStatus.ROLLED_BACK, appliedAt: new Date(), rolledBackAt: new Date(), takenAt: new Date() },
-        { id: 'snap-3', environment: 'staging', snapshotKey: 'key-3', migrationCount: 3, status: SnapshotStatus.PENDING, appliedAt: null, rolledBackAt: null, takenAt: new Date() },
+        {
+          id: 'snap-1',
+          environment: 'staging',
+          snapshotKey: 'key-1',
+          migrationCount: 2,
+          status: SnapshotStatus.APPLIED,
+          appliedAt: new Date(),
+          rolledBackAt: null,
+          takenAt: new Date(),
+        },
+        {
+          id: 'snap-2',
+          environment: 'production',
+          snapshotKey: 'key-2',
+          migrationCount: 1,
+          status: SnapshotStatus.ROLLED_BACK,
+          appliedAt: new Date(),
+          rolledBackAt: new Date(),
+          takenAt: new Date(),
+        },
+        {
+          id: 'snap-3',
+          environment: 'staging',
+          snapshotKey: 'key-3',
+          migrationCount: 3,
+          status: SnapshotStatus.PENDING,
+          appliedAt: null,
+          rolledBackAt: null,
+          takenAt: new Date(),
+        },
       ];
-      jest.spyOn(service['migrationSnapshotRepository'], 'find').mockResolvedValue(mockSnapshots);
+      jest
+        .spyOn(service['migrationSnapshotRepository'], 'find')
+        .mockResolvedValue(mockSnapshots);
 
       const result = await service.getMigrationHistory();
 
@@ -680,9 +717,15 @@ describe('AdminService', () => {
     });
 
     it('should return empty applied migrations and log a warning when migrations table query fails', async () => {
-      jest.spyOn(service['dataSource'], 'query').mockRejectedValue(new Error('relation "migrations" does not exist'));
-      jest.spyOn(service['migrationSnapshotRepository'], 'find').mockResolvedValue([]);
-      const warnSpy = jest.spyOn(service['logger'], 'warn').mockImplementation(() => {});
+      jest
+        .spyOn(service['dataSource'], 'query')
+        .mockRejectedValue(new Error('relation "migrations" does not exist'));
+      jest
+        .spyOn(service['migrationSnapshotRepository'], 'find')
+        .mockResolvedValue([]);
+      const warnSpy = jest
+        .spyOn(service['logger'], 'warn')
+        .mockImplementation(() => {});
 
       const result = await service.getMigrationHistory();
 
@@ -694,7 +737,11 @@ describe('AdminService', () => {
 
     it('should combine applied migrations and snapshots in the response', async () => {
       const mockMigrations = [
-        { id: 1, timestamp: '1762000000000', name: 'CreateMigrationSnapshots1762000000000' },
+        {
+          id: 1,
+          timestamp: '1762000000000',
+          name: 'CreateMigrationSnapshots1762000000000',
+        },
       ];
       const mockSnapshot: MigrationSnapshot = {
         id: 'snap-1',
@@ -707,8 +754,12 @@ describe('AdminService', () => {
         takenAt: new Date(),
       };
 
-      jest.spyOn(service['dataSource'], 'query').mockResolvedValue(mockMigrations);
-      jest.spyOn(service['migrationSnapshotRepository'], 'find').mockResolvedValue([mockSnapshot]);
+      jest
+        .spyOn(service['dataSource'], 'query')
+        .mockResolvedValue(mockMigrations);
+      jest
+        .spyOn(service['migrationSnapshotRepository'], 'find')
+        .mockResolvedValue([mockSnapshot]);
 
       const result = await service.getMigrationHistory();
 

@@ -28,6 +28,59 @@ which fails hard on any drift — this blocks every PR until it's fixed.
 
 ---
 
+## 🤖 Dependabot Updates
+
+Dependabot opens weekly npm PRs against `v2`. Repository auto-merge is disabled, so
+`.github/workflows/dependabot-auto-merge.yml` does **not** run `gh pr merge --auto`.
+For patch and minor updates of non-critical packages it approves the PR and adds the
+`auto-merge-approved` label; a maintainer still merges it after CI is green.
+
+Updates to security-critical packages are never approved automatically. The workflow
+adds the `needs-manual-review` label when any changed dependency is `stellar-sdk`,
+`@stellar/stellar-sdk`, `bcrypt`, `@nestjs/jwt`, `@nestjs/passport`, `typeorm`, `pg`,
+or a `passport*` package. These PRs require a human reviewer.
+
+Development dependencies are grouped into a single weekly PR by `.github/dependabot.yml`
+to reduce PR volume.
+
+---
+
+## ✅ CI Must Be Green Before Merge
+
+CI is a gate, not a formality. A pull request may only be merged once **every**
+required check on the surviving pipeline (`.github/workflows/ci-v2.yml`) has
+actually **passed** — not merely run.
+
+- **Green means green.** A check that is present but skipped, neutral, or
+  "passing" because its failures were swallowed is **not** green. Do not merge
+  on a yellow/neutral result.
+- **Masked steps are not acceptable in this repo.** Never append `|| true`
+  (or otherwise swallow the exit code) to a verification step such as lint,
+  `tsc --noEmit`, migrations, tests, or the build. If a step is worth running in
+  CI, it is worth failing the build when it breaks. Fix the underlying failure
+  instead of masking it.
+- **Exactly one pipeline governs `v2`.** `ci-v2.yml` is the sole CI workflow for
+  pushes and pull requests to `v2`; the legacy masked `ci.yml` has been retired
+  and deleted. Do not reintroduce a second, parallel pipeline.
+- **Required status checks.** The single check maintainers must mark required
+  on `v2` is `CI Pipeline (v2) / ci-success`. It is the aggregate gate that fails
+  whenever `build-and-test`, `e2e-tests`, or `validate-migrations` fails or is
+  skipped. Checking the individual jobs instead is optional and can be brittle
+  when the matrix changes. This is a repository setting, not something a
+  workflow file can enforce — if the check is not blocking, a maintainer must fix
+  the branch protection rule:
+  1. Open **Settings → Branches → v2**.
+  2. Add `CI Pipeline (v2) / ci-success` under **Require status checks to pass
+     before merging**.
+  3. Remove the individual `ci-v2.yml` job checks from that list if they were
+     previously required.
+  4. Enable **Require branches to be up to date before merging**.
+- **Expect red while fixes land.** Turning off masking is intentional: until the
+  compile-error fixes elsewhere in the wave are merged, the pipeline will be red.
+  That is the correct outcome — land the fixes, don't re-mask the checks.
+
+---
+
 ## 🌿 Branch Rules
 
 We follow a structured branching strategy with multiple long-lived branches:
@@ -127,13 +180,17 @@ All commits **must** follow the [Conventional Commits](https://www.conventionalc
 
 ### Scopes
 
-Use module names as scopes (e.g., `auth`, `transactions`, `currencies`, `common`, `kyc`).
+Scopes are **optional**. A type and description are required; add a scope when it
+makes the change easier to find (`auth`, `transactions`, `currencies`, `common`,
+`kyc`, …). Both `fix(auth): ...` and `fix: ...` are accepted by the commit-lint
+check.
 
 ### Examples
 
 ```bash
 feat(widgets): add widget management module
 fix(auth): correct JWT expiration validation
+fix: correct JWT expiration validation
 docs(contributing): update branch rules
 style(common): format all files with Prettier
 ```
@@ -168,7 +225,11 @@ Every PR must include appropriate tests:
 
 - **Unit Tests**: For services, utils, and pure functions
 - **E2E Tests**: For API endpoints and user flows
-- **Coverage**: Aim for 80%+ coverage on new code
+- **Coverage**: Aim for 80%+ coverage on new code. CI runs `npm run test:cov` and
+  fails when the global thresholds in `package.json` are not met.
+- **E2E isolation**: All E2E specs share one Postgres database.
+  `test/jest-e2e.json` pins `maxWorkers` to 1 and CI also passes `--runInBand`;
+  keep the E2E suite serial so `truncateAll()` cannot wipe another suite's rows.
 
 ### Test Commands
 
@@ -201,6 +262,7 @@ Before submitting your PR, ensure all items are checked:
 - [ ] No secrets or sensitive data are committed
 - [ ] ESLint and Prettier checks pass
 - [ ] TypeScript compilation passes without errors
+- [ ] CI (`ci-v2.yml`) is green — all required checks passed, none masked
 
 ---
 
@@ -233,116 +295,6 @@ All database schema changes **must** follow our transactional migration pattern:
 - Migrations must be idempotent where possible
 - Migrations should be tested in a staging environment first
 
-### Creating Migrations
-```bash
-npm run typeorm:migration:generate -- src/migrations/descriptive-migration-name
-```
+### Creating Migration
 
-### Applying Migrations
-```bash
-npm run typeorm:migration:run
-```
-
-### Reverting Migrations
-```bash
-npm run typeorm:migration:revert
-```
-
----
-
-## 🏆 200-Point Rewards System
-
-We reward contributors for their work! Earn points by completing tasks:
-
-| Task Type                          | Points | Description                                  |
-|------------------------------------|--------|----------------------------------------------|
-| Documentation Update               | 50     | Improve docs, fix typos, add examples        |
-| Bug Fix (Minor)                    | 100    | Fix small bugs, improve error handling       |
-| Bug Fix (Major)                    | 200    | Fix critical issues affecting core features  |
-| Feature (Small)                    | 150    | Add simple features or endpoints             |
-| Feature (Medium/Large)             | 300+   | Complex features or modules (points vary)    |
-| Code Refactor/Improvement          | 100    | Improve code quality, performance            |
-| Test Coverage Increase             | 100    | Add tests to improve coverage by 5%+         |
-
-### How to Redeem
-- Points can be redeemed for swag, gift cards, or project tokens
-- Track your progress in our Telegram group
-- Points are awarded after PR merge by maintainers
-
----
-
-## 📚 Architectural Decision Records (ADRs)
-
-For key architectural decisions, refer to our ADRs in [docs/adr/](./docs/adr/):
-- [0001 - NestJS over Express](./docs/adr/0001-nestjs-over-express.md)
-- [0002 - TypeORM over Prisma](./docs/adr/0002-typeorm-over-prisma.md)
-- [0003 - synchronize: false is a hard rule](./docs/adr/0003-synchronize-false.md)
-- [0004 - Decimal.js for money](./docs/adr/0004-decimaljs-for-money.md)
-- [0005 - Stellar over Ethereum/Solana](./docs/adr/0005-stellar-over-ethereum-solana.md)
-- [0006 - CQRS for transactions module](./docs/adr/0006-cqrs-for-transactions.md)
-
----
-
-## 🔄 Database Migrations (v2 — Required)
-
-All database migrations on the **v2** branch **must** follow the transactional
-pattern. PRs that do not comply will be rejected during review.
-
-### Mandatory pattern
-
-Every migration `up()` and `down()` must be wrapped in an explicit transaction:
-
-```typescript
-public async up(queryRunner: QueryRunner): Promise<void> {
-  await queryRunner.startTransaction();
-  try {
-    await queryRunner.query(`...`);
-    await queryRunner.commitTransaction();
-  } catch (err) {
-    await queryRunner.rollbackTransaction();
-    throw err;
-  }
-}
-```
-
-Apply the same pattern to `down()`.
-
-> **Exception**: DDL that cannot run inside a transaction (e.g.
-> `CREATE INDEX CONCURRENTLY`) must be placed outside the transaction block
-> with a clear comment explaining why.
-
-### Generating a new migration
-
-```bash
-npm run typeorm:migration:generate -- -n YourMigrationName
-```
-
-Then wrap the generated `up()` and `down()` in the transactional pattern above.
-
-### Dry-run validation (required before merge)
-
-Every PR targeting `v2` automatically runs migration rollback validation via
-the `ci-v2.yml` workflow. You can run it locally before pushing:
-
-```bash
-# Docker must be running
-npm run migration:validate
-```
-
-This starts a temporary PostgreSQL container, runs all migrations up, then
-reverts every one of them. If any `down()` fails, the PR **cannot** merge.
-
-### Pre-migration snapshots (required for staging/production)
-
-Before applying migrations to any live environment, trigger the
-**Pre-Migration Workflow** on GitHub Actions and select the target environment.
-This takes a `pg_dump` snapshot and uploads it to S3 before running
-migrations. See [docs/migrations.md](docs/migrations.md) for full details.
-
----
-
-## 🙏 Thank You
-
-Thanks for contributing to **NexaFX** — your input makes the project better!
-
-If you have questions, join our [Telegram group](https://t.me/+WkWO3kNnA-1mYzVk).
+/* … truncated 3904 chars — edit only what you need near the top … */

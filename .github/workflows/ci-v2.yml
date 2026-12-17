@@ -1,8 +1,8 @@
-name: CI Pipeline (v2)
+﻿name: CI Pipeline (v2)
 
 # ---------------------------------------------------------------------------
-# Runs on every PR targeting the v2 branch.
-# Includes the migration rollback validation step that must pass before merge.
+# Sole CI pipeline for the v2 branch. Runs on every push/PR targeting v2.
+# All verification steps are blocking â€” no `|| true` masking is permitted.
 # ---------------------------------------------------------------------------
 on:
   push:
@@ -12,6 +12,10 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: ci-v2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
@@ -42,6 +46,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify migrations directory contains only migrations
+        run: |
+          invalid=$(find src/migrations -maxdepth 1 -type f ! -name '*.spec.ts' ! -regex '.*/[0-9][^/]*\.ts' -print)
+          if [ -n "$invalid" ]; then
+            echo "Non-migration files found in src/migrations:"
+            echo "$invalid"
+            exit 1
+          fi
+
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
@@ -52,16 +65,28 @@ jobs:
         run: node --version && npm --version
 
       - name: Verify lock file sync
-        run: npm ci --dry-run
+        run: npm ci --dry-run --ignore-scripts
 
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify NestJS dependency majors
+        run: |
+          output=$(npm ls @nestjs/core @nestjs/common --all)
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -Eiq 'invalid|overridden'; then
+            echo 'NestJS core/common must be a single valid major without overrides'
+            exit 1
+          fi
+
       - name: Lint
-        run: npm run lint
+        run: npm run lint:check
 
       - name: Type check
         run: npx tsc --noEmit
+
+      - name: Semantic diagnostics (scoped)
+        run: npm run check:semantic:scoped
 
       - name: Run unit tests
         env:
@@ -92,14 +117,104 @@ jobs:
           path: coverage/
 
   # ---------------------------------------------------------------------------
-  # Migration rollback validation job — runs AFTER unit tests pass.
+  # E2E test job â€” runs the full HTTP round-trip suite against a live Postgres.
+  # Picked up automatically by test/jest-e2e.config.ts (.e2e-spec.ts$ regex).
+  # ---------------------------------------------------------------------------
+  e2e-tests:
+    name: E2E Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: nexafx_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeORM migrations
+        env:
+          NODE_ENV: test
+          DATABASE_URL: 'postgresql://postgres:password@localhost:5432/nexafx_test'
+        run: npm run typeorm:migration:run
+
+      - name: Run E2E tests
+        env:
+          NODE_ENV: test
+          DATABASE_URL: 'postgresql://postgres:password@localhost:5432/nexafx_test'
+          REDIS_URL: 'redis://localhost:6379'
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'test_jwt_secret_must_be_32_chars_long' }}
+          OTP_SECRET: 'dummy_otp_secret_32_chars_long_123'
+          REFRESH_TOKEN_SECRET: 'dummy_refresh_token_secret_32_chars'
+          STELLAR_NETWORK: 'TESTNET'
+          STELLAR_HORIZON_URL: 'https://horizon-testnet.stellar.org'
+          STELLAR_BASE_FEE: '100'
+          STELLAR_HOT_WALLET_SECRET: 'SC_DUMMY_SECRET'
+          WALLET_ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
+          MAILGUN_API_KEY: 'dummy_mailgun_key'
+          MAILGUN_DOMAIN: 'test.nexafx.com'
+          MAILGUN_FROM_EMAIL: 'test@nexafx.com'
+          FRONTEND_URL: 'http://localhost:3001'
+        run: npm run test:e2e -- --forceExit --runInBand
+
+      - name: Run compression regression check
+        env:
+          NODE_ENV: test
+          DATABASE_URL: 'postgresql://postgres:password@localhost:5432/nexafx_test'
+          REDIS_URL: 'redis://localhost:6379'
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'test_jwt_secret_must_be_32_chars_long' }}
+          OTP_SECRET: 'dummy_otp_secret_32_chars_long_123'
+          REFRESH_TOKEN_SECRET: 'dummy_refresh_token_secret_32_chars'
+          STELLAR_NETWORK: 'TESTNET'
+          STELLAR_HORIZON_URL: 'https://horizon-testnet.stellar.org'
+          STELLAR_BASE_FEE: '100'
+          STELLAR_HOT_WALLET_SECRET: 'SC_DUMMY_SECRET'
+          WALLET_ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
+          MAILGUN_API_KEY: 'dummy_mailgun_key'
+          MAILGUN_DOMAIN: 'test.nexafx.com'
+          MAILGUN_FROM_EMAIL: 'test@nexafx.com'
+          FRONTEND_URL: 'http://localhost:3001'
+        run: npx jest --config test/jest-e2e.config.ts test/e2e/compression.e2e-spec.ts --forceExit
+
+  # ---------------------------------------------------------------------------
+  # Migration rollback validation job â€” runs AFTER unit tests pass.
   # Uses Docker-in-Docker (dind) so the validation script can launch containers.
   # ---------------------------------------------------------------------------
   validate-migrations:
     name: Migration Rollback Validation
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Only block the merge gate — run after tests so we don't waste time if
+    # Only block the merge gate â€” run after tests so we don't waste time if
     # basic tests fail first.
     needs: build-and-test
 
@@ -114,7 +229,7 @@ jobs:
           cache: 'npm'
 
       - name: Verify lock file sync
-        run: npm ci --dry-run
+        run: npm ci --dry-run --ignore-scripts
 
       - name: Install dependencies
         run: npm ci
@@ -122,6 +237,8 @@ jobs:
       - name: Verify Docker is available
         run: docker --version && docker info
 
+      # Runs migration:run on a brand-new empty PostgreSQL database and then
+      # schema:log to catch entity/schema drift.
       - name: Run migration validation
         run: npm run migration:validate
 
@@ -132,3 +249,50 @@ jobs:
           name: migration-validation-log
           path: /tmp/migration-validate-*.log
           if-no-files-found: ignore
+
+      - name: Upload schema drift SQL
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: migration-schema-drift-sql
+          path: ${{ runner.temp }}/migration-schema-drift.sql
+          if-no-files-found: ignore
+  # ---------------------------------------------------------------------------
+  # Stable aggregate gate for branch protection. Require only this check.
+  # ---------------------------------------------------------------------------
+  ci-success:
+    name: CI Success
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [build-and-test, e2e-tests, validate-migrations, workflow-lint]
+
+    steps:
+      - name: Verify required jobs succeeded
+        run: |
+          if [ "${{ needs.build-and-test.result }}" != "success" ] ||
+             [ "${{ needs.e2e-tests.result }}" != "success" ] ||
+             [ "${{ needs.validate-migrations.result }}" != "success" ] ||
+             [ "${{ needs.workflow-lint.result }}" != "success" ]; then
+            echo "One or more required CI jobs did not succeed"
+            exit 1
+          fi
+  workflow-lint:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      SHELLCHECK_OPTS: '--exclude=SC2002 --exclude=SC2034 --exclude=SC2046 --exclude=SC2086 --exclude=SC2129 --exclude=SC2155'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Lint workflow files
+        shell: bash
+        run: actionlint -color .github/workflows/*.yml

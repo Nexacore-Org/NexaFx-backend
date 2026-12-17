@@ -5,26 +5,16 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Repository, In } from 'typeorm';
-import {
-  Notification,
-  NotificationStatus,
-  NotificationType,
-} from './entities/notification.entity';
-import { CreateNotificationDto } from './dto/create-notification.dto';
-import { resolveDeepLink } from './deep-links.registry';
-import { UpdateNotificationDto } from './dto/update-notification.dto';
-import {
-  NotificationResponseDto,
-  PaginatedNotificationResponse,
-} from './dto/notification-response.dto';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
 import { Notification, NotificationType } from './entities/notification.entity';
+import { CreateNotificationDto } from './dto/create-notification.dto';
+import { resolveDeepLink, buildFcmData } from './deep-links.registry';
+import { InjectRepository } from '@nestjs/typeorm';
 import { User } from '../users/user.entity';
 import { FCMService } from '../firebase/fcm.service';
 import { ConfigService } from '@nestjs/config';
-import Mailgun from 'mailgun.js';
-import FormData from 'form-data';
+import { MailService } from '../modules/mail/mail.service';
+import { NotificationsGateway } from './notifications.gateway';
+import { NotificationPreferenceService } from './services/notification-preference.service';
 
 @Injectable()
 export class NotificationsService {
@@ -37,69 +27,95 @@ export class NotificationsService {
     private readonly userRepository: Repository<User>,
     private readonly fcmService: FCMService,
     private readonly configService: ConfigService,
+    private readonly mailService: MailService,
+    private readonly notificationsGateway: NotificationsGateway,
+    private readonly preferenceService: NotificationPreferenceService,
   ) {}
 
+  async create(dto: CreateNotificationDto): Promise<Notification>;
   async create(
-    createNotificationDto: CreateNotificationDto,
-  ): Promise<NotificationResponseDto | null> {
+    userId: string,
+    type: NotificationType,
+    title: string,
+    body: string,
+    data?: Record<string, any>,
+  ): Promise<Notification>;
+  async create(
+    userIdOrDto: string | CreateNotificationDto,
+    type?: NotificationType,
+    title?: string,
+    body?: string,
+    data?: Record<string, any>,
+  ): Promise<Notification> {
     try {
-      const preference = await this.preferenceService.getPreference(
-        createNotificationDto.userId,
-        createNotificationDto.type,
-      );
+      let notification: Notification;
+      if (typeof userIdOrDto === 'string') {
+        const resolvedData = this.resolveActionUrl(
+          type as NotificationType,
+          data,
+        );
+        notification = this.notificationRepository.create({
+          userId: userIdOrDto,
+          type: type as NotificationType,
+          title: title as string,
+          body: body as string,
+          data: resolvedData,
+        });
+      } else {
+        const dto = userIdOrDto;
+        const deepLink =
+          dto.actionUrl ??
+          resolveDeepLink(dto.type, {
+            notificationId: '',
+            resourceId: (dto as any).relatedId,
+          });
 
-      if (
-        !(await this.preferenceService.isChannelEnabled(
-          createNotificationDto.userId,
-          createNotificationDto.type,
-          'inApp',
-        ))
-      ) {
-        return null;
+        const metadata = dto.metadata || {};
+        const mergedData = { ...metadata, actionUrl: deepLink };
+
+        notification = this.notificationRepository.create({
+          userId: dto.userId,
+          type: dto.type,
+          title: dto.title,
+          body: dto.message || '',
+          data: mergedData,
+        });
       }
 
-      const deepLink =
-        createNotificationDto.actionUrl ??
-        resolveDeepLink(createNotificationDto.type, {
-          notificationId: '',
-          resourceId: createNotificationDto.relatedId,
-        });
-
-      const dtoWithDeepLink = { ...createNotificationDto, actionUrl: deepLink };
-
-      const notification = this.notificationsRepository.create(
-        preference.digestMode === NotificationDigestMode.IMMEDIATE
-          ? dtoWithDeepLink
-          : {
-              ...dtoWithDeepLink,
-              metadata: {
-                ...(createNotificationDto.metadata ?? {}),
-                digestMode: preference.digestMode,
-                digestPending: true,
-              },
-            },
-      );
-      const saved = await this.notificationsRepository.save(notification);
-      return this.mapToResponseDto(saved);
+      const saved = await this.notificationRepository.save(notification);
+      this.emitToUser(saved);
+      return saved;
     } catch (error) {
       this.logger.error('Failed to create notification', error);
       throw new BadRequestException('Failed to create notification');
     }
   }
-  async updateBatchStatus(
-    notificationIds: string[],
-    status: NotificationStatus,
-  ): Promise<{ updated: number }> {
-    if (!notificationIds || notificationIds.length === 0) {
-      throw new BadRequestException('Notification IDs are required');
+
+  /**
+   * Resolve a deep link for a notification type + data payload and store it
+   * under data.actionUrl so clients (and FCM) can navigate to the right screen.
+   */
+  private resolveActionUrl(
+    type: NotificationType,
+    data?: Record<string, any>,
+  ): Record<string, any> {
+    const base = data ? { ...data } : {};
+    if (base.actionUrl) {
+      return base;
     }
 
-    const result = await this.notificationsRepository.update(
-      { id: In(notificationIds) },
-      { status },
-    );
+    const resourceId =
+      base.transactionId ?? base.resourceId ?? base.relatedId ?? undefined;
 
-    return { updated: result.affected || 0 };
+    const actionUrl = resolveDeepLink(type, {
+      notificationId: base.notificationId ?? '',
+      resourceId,
+    });
+
+    if (actionUrl) {
+      base.actionUrl = actionUrl;
+    }
+    return base;
   }
 
   async dispatch(
@@ -108,48 +124,43 @@ export class NotificationsService {
     title: string,
     body: string,
     data?: Record<string, any>,
-  ): Promise<Notification> {
-    // 1. Create the in-app notification record in the DB
-    const notification = await this.create(userId, type, title, body, data);
+  ): Promise<Notification | null> {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user) {
+      this.logger.warn(
+        `User ${userId} not found during notification dispatch.`,
+      );
+      return null;
+    }
+
+    const channels = await this.preferenceService.getChannelPreferences(
+      userId,
+      type,
+    );
+    const notification = channels.inAppEnabled
+      ? await this.create(userId, type, title, body, data)
+      : null;
 
     try {
-      // 2. Fetch the user and their notification preferences
-      const user = await this.userRepository.findOne({ where: { id: userId } });
-      if (!user) {
-        this.logger.warn(
-          `User ${userId} not found during notification dispatch.`,
-        );
-        return notification;
+      if (channels.pushEnabled) {
+        const notificationData =
+          notification?.data ?? this.resolveActionUrl(type, data);
+        const fcmData = buildFcmData(type, {
+          notificationId: String(notificationData.notificationId ?? ''),
+          resourceId:
+            notificationData.transactionId ??
+            notificationData.resourceId ??
+            notificationData.relatedId,
+          resourceType: notificationData.resourceType,
+          actionType: notificationData.actionType,
+        });
+        await this.fcmService.sendPush(userId, title, body, fcmData);
       }
 
-      const prefs = user.notificationPreferences || {
-        email: true,
-        push: true,
-        types: { TRANSACTION: true, KYC: true, RATE_ALERT: true },
-      };
-
-      // Check if this type is enabled for the user
-      const isTypeEnabled =
-        type === NotificationType.SYSTEM || prefs.types?.[type] !== false;
-
-      if (!isTypeEnabled) {
-        this.logger.log(
-          `Notification type ${type} is disabled for user ${userId}. Skipping delivery.`,
-        );
-        return notification;
-      }
-
-      // 3. Send FCM push if push preference is enabled (opt-in based on user preferences)
-      if (prefs.push === true) {
-        await this.fcmService.sendPush(userId, title, body, data);
-      }
-
-      // 4. Send email if email preference is enabled (opt-in based on user preferences)
-      if (prefs.email === true && user.email) {
-        await this.sendEmail(user.email, title, body);
+      if (channels.emailEnabled && user.email) {
+        await this.sendEmail(userId, type, user.email, title, body);
       }
     } catch (error) {
-      // Catch and log dispatch errors to ensure main flows are not blocked
       this.logger.error(
         `Failed to deliver dispatch notifications for user ${userId}: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -159,13 +170,27 @@ export class NotificationsService {
   }
 
   /**
+   * Emit a newly created notification to the user's real-time socket room.
+   * Failures here must never break the notification creation flow.
+   */
+  private emitToUser(notification: Notification): void {
+    try {
+      this.notificationsGateway.sendToUser(notification.userId, notification);
+    } catch (error) {
+      this.logger.error(
+        `Failed to emit real-time notification for user ${notification.userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
    * Create and deliver a notification from a compact payload, e.g. when a
    * background job (like statement generation) notifies a user.
    */
   async createAndSend(
     userId: string,
     payload: { title: string; body: string; type: NotificationType },
-  ): Promise<Notification> {
+  ): Promise<Notification | null> {
     return this.dispatch(userId, payload.type, payload.title, payload.body);
   }
 
@@ -226,7 +251,22 @@ export class NotificationsService {
     return { count };
   }
 
+  /**
+   * Escape user-influenced text before interpolating it into the branded
+   * HTML email template to prevent HTML/link injection.
+   */
+  private escapeHtml(value: string): string {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   private async sendEmail(
+    userId: string,
+    notificationType: NotificationType,
     to: string,
     subject: string,
     body: string,
@@ -240,41 +280,43 @@ export class NotificationsService {
       return;
     }
 
-    const apiKey = this.configService.get<string>('MAILGUN_API_KEY');
-    const domain = this.configService.get<string>('MAILGUN_DOMAIN');
-    const fromEmail = this.configService.get<string>('MAILGUN_FROM_EMAIL');
-    const fromName =
-      this.configService.get<string>('MAILGUN_FROM_NAME') ?? 'NexaFX';
+    const safeSubject = this.escapeHtml(subject);
+    const safeBody = this.escapeHtml(body);
+    const unsubscribeToken = this.preferenceService.generateUnsubscribeToken(
+      userId,
+      notificationType,
+    );
+    const frontendUrl =
+      this.configService.get<string>('FRONTEND_URL') ?? 'http://localhost:3001';
+    const unsubscribeUrl = `${frontendUrl.replace(/\/$/, '')}/notifications/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`;
+    const safeUnsubscribeUrl = this.escapeHtml(unsubscribeUrl);
 
-    if (!apiKey || !domain || !fromEmail) {
-      this.logger.error(
-        'Missing Mailgun configuration: MAILGUN_API_KEY, MAILGUN_DOMAIN, and MAILGUN_FROM_EMAIL are required',
-      );
-      return;
-    }
+    const html = `
+      <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 5px;">
+        <h2 style="color: #333;">${safeSubject}</h2>
+        <p style="font-size: 16px; color: #555; line-height: 1.5;">${safeBody}</p>
+        <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
+        <p style="font-size: 12px; color: #999; text-align: center;">
+          <a href="${safeUnsubscribeUrl}">Unsubscribe from these emails</a>
+        </p>
+        <p style="font-size: 12px; color: #999; text-align: center;">This is an automated notification from NexaFX.</p>
+      </div>
+    `;
 
     try {
-      const mailgun = new Mailgun(FormData);
-      const client = mailgun.client({ username: 'api', key: apiKey });
-
-      await client.messages.create(domain, {
-        from: `${fromName} <${fromEmail}>`,
-        to: [to],
-        subject: subject,
-        html: `
-          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 5px;">
-            <h2 style="color: #333;">${subject}</h2>
-            <p style="font-size: 16px; color: #555; line-height: 1.5;">${body}</p>
-            <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
-            <p style="font-size: 12px; color: #999; text-align: center;">This is an automated notification from NexaFX.</p>
-          </div>
-        `,
-        text: body,
+      await this.mailService.enqueueEmail({
+        to,
+        subject,
+        html,
+        text: `${body}\n\nUnsubscribe: ${unsubscribeUrl}`,
+        headers: {
+          'List-Unsubscribe': `<${unsubscribeUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        },
       });
-      this.logger.log(`Email sent successfully to ${to}`);
     } catch (error) {
       this.logger.error(
-        `Failed to send email to ${to}: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to enqueue notification email to ${to}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }

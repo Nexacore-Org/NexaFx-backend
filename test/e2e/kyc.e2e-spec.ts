@@ -6,7 +6,13 @@ import * as fs from 'fs';
 import { DataSource } from 'typeorm';
 import { AppModule } from '../../src/app.module';
 import { createTestApp } from '../helpers/app.helper';
-import { truncateAll, seedTestUser, seedAdminUser, getLatestOtp, setupTestDatabase } from '../helpers/db.helper';
+import {
+  truncateAll,
+  seedTestUser,
+  seedAdminUser,
+  getLatestOtp,
+  setupTestDatabase,
+} from '../helpers/db.helper';
 
 describe('KYC E2E Tests', () => {
   let app: INestApplication;
@@ -94,10 +100,10 @@ describe('KYC E2E Tests', () => {
     );
     adminId = adminResult[0].id;
 
-    await dataSource.query(
-      `UPDATE "user" SET role = $1 WHERE id = $2`,
-      ['ADMIN', adminId],
-    );
+    await dataSource.query(`UPDATE "user" SET role = $1 WHERE id = $2`, [
+      'ADMIN',
+      adminId,
+    ]);
   });
 
   describe('POST /kyc/apply', () => {
@@ -106,8 +112,16 @@ describe('KYC E2E Tests', () => {
         .post('/v1/kyc/apply')
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
-        .attach('governmentIdFront', Buffer.from('fake-id-front.pdf'), 'id-front.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdFront',
+          Buffer.from('fake-id-front.pdf'),
+          'id-front.pdf',
+        )
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -150,9 +164,7 @@ describe('KYC E2E Tests', () => {
     });
 
     it('should require authentication', async () => {
-      await request(app.getHttpServer())
-        .get('/v1/kyc/status')
-        .expect(401);
+      await request(app.getHttpServer()).get('/v1/kyc/status').expect(401);
     });
   });
 
@@ -164,7 +176,11 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
         .attach('governmentIdFront', Buffer.from('fake-id.pdf'), 'id.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -196,7 +212,11 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
         .attach('governmentIdFront', Buffer.from('fake-id.pdf'), 'id.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -212,6 +232,29 @@ describe('KYC E2E Tests', () => {
   });
 
   describe('POST /admin/kyc/reject', () => {
+    it('should reject invalid rejection payloads', async () => {
+      const applicationId = '00000000-0000-0000-0000-000000000000';
+      const endpoint = `/v1/admin/kyc/${applicationId}/reject`;
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 'r'.repeat(256) })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 12345 })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(endpoint)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ reason: 'Valid rejection reason', requireResubmission: 'true' })
+        .expect(400);
+    });
+
     it('should reject KYC and set RESUBMISSION_REQUIRED status', async () => {
       // Submit KYC
       const kycResponse = await request(app.getHttpServer())
@@ -219,7 +262,11 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
         .attach('governmentIdFront', Buffer.from('fake-id.pdf'), 'id.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -243,7 +290,9 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .expect(200);
 
-      expect(statusResponse.body.application?.status).toBe('RESUBMISSION_REQUIRED');
+      expect(statusResponse.body.application?.status).toBe(
+        'RESUBMISSION_REQUIRED',
+      );
     });
 
     it('should require reason for rejection', async () => {
@@ -253,7 +302,11 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
         .attach('governmentIdFront', Buffer.from('fake-id.pdf'), 'id.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -276,7 +329,11 @@ describe('KYC E2E Tests', () => {
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
         .attach('governmentIdFront', Buffer.from('fake-id.pdf'), 'id.pdf')
-        .attach('governmentIdBack', Buffer.from('fake-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdBack',
+          Buffer.from('fake-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('fake-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 
@@ -294,8 +351,16 @@ describe('KYC E2E Tests', () => {
         .post(`/v1/kyc/resubmit/${applicationId}`)
         .set('Authorization', `Bearer ${userAccessToken}`)
         .field('targetTier', 'STANDARD')
-        .attach('governmentIdFront', Buffer.from('better-id.pdf'), 'id-front.pdf')
-        .attach('governmentIdBack', Buffer.from('better-id-back.pdf'), 'id-back.pdf')
+        .attach(
+          'governmentIdFront',
+          Buffer.from('better-id.pdf'),
+          'id-front.pdf',
+        )
+        .attach(
+          'governmentIdBack',
+          Buffer.from('better-id-back.pdf'),
+          'id-back.pdf',
+        )
         .attach('selfie', Buffer.from('better-selfie.jpg'), 'selfie.jpg')
         .expect(201);
 

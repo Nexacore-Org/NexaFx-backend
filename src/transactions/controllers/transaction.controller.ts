@@ -11,6 +11,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { Audit } from '../../common/decorators/audit.decorator';
 import {
@@ -36,6 +37,7 @@ import {
   TransactionResponseDto,
   TransactionListResponseDto,
   SwapResponseDto,
+  DepositResponseDto,
 } from '../dtos/transaction-response.dto';
 import { Roles } from '../../auth/decorators/roles.decorator';
 import { RolesGuard } from '../../auth/guards/roles.guard';
@@ -59,7 +61,7 @@ export class TransactionsController {
   @ApiResponse({
     status: 201,
     description: 'Deposit transaction created successfully',
-    type: TransactionResponseDto,
+    type: DepositResponseDto,
   })
   @ApiResponse({
     status: 400,
@@ -69,12 +71,15 @@ export class TransactionsController {
     status: 401,
     description: 'Unauthorized - Invalid or missing JWT token',
   })
-  @ApiResponse({ status: 500, description: 'Blockchain transaction failed' })
+  @ApiResponse({
+    status: 500,
+    description: 'Failed to create deposit payment instructions',
+  })
   @Audit('transaction.created')
   async createDeposit(
     @Request() req,
     @Body() createDepositDto: CreateDepositDto,
-  ): Promise<TransactionResponseDto> {
+  ): Promise<DepositResponseDto> {
     return this.transactionsService.createDeposit(
       req.user.userId,
       createDepositDto,
@@ -181,19 +186,26 @@ export class TransactionsController {
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   @ApiResponse({ status: 500, description: 'Blockchain verification failed' })
   async verifyTransaction(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
+    // Argument order matters: the service signature is
+    // (transactionId, requestingUserId, requestingUserRole, adminId).
+    // req.user.id does not exist on the validated JWT user, so passing it as
+    // the role left requestingUserRole undefined and skipped the status guard.
     return this.transactionsService.verifyTransaction(
       id,
       req.user.userId,
-      req.user.id,
       req.user.role,
+      req.user.userId,
     );
   }
 
   @Get('tags')
-  @ApiOperation({ summary: 'Get all unique tags used by the authenticated user with usage count' })
+  @ApiOperation({
+    summary:
+      'Get all unique tags used by the authenticated user with usage count',
+  })
   @ApiResponse({
     status: 200,
     description: 'List of tags and their usage counts',
@@ -258,21 +270,30 @@ export class TransactionsController {
   })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async findOne(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.findOne(id, req.user.userId);
   }
 
   @Patch(':id/note')
-  @ApiOperation({ summary: 'Add or update a private note on a transaction (owner only)' })
+  @ApiOperation({
+    summary: 'Add or update a private note on a transaction (owner only)',
+  })
   @ApiParam({ name: 'id', description: 'Transaction UUID' })
   @ApiBody({ type: UpdateNoteDto })
-  @ApiResponse({ status: 200, description: 'Note updated', type: TransactionResponseDto })
-  @ApiResponse({ status: 403, description: 'Forbidden - not the transaction owner' })
+  @ApiResponse({
+    status: 200,
+    description: 'Note updated',
+    type: TransactionResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Forbidden - not the transaction owner',
+  })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async updateNote(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() body: UpdateNoteDto,
     @Request() req,
   ): Promise<TransactionResponseDto> {
@@ -280,45 +301,58 @@ export class TransactionsController {
       id,
       req.user.userId,
       body.note ?? null,
-    ) as unknown as TransactionResponseDto;
+    );
   }
 
   @Delete(':id/note')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Clear the private note on a transaction (owner only)' })
+  @ApiOperation({
+    summary: 'Clear the private note on a transaction (owner only)',
+  })
   @ApiParam({ name: 'id', description: 'Transaction UUID' })
-  @ApiResponse({ status: 200, description: 'Note cleared', type: TransactionResponseDto })
-  @ApiResponse({ status: 403, description: 'Forbidden - not the transaction owner' })
+  @ApiResponse({
+    status: 200,
+    description: 'Note cleared',
+    type: TransactionResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Forbidden - not the transaction owner',
+  })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async deleteNote(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
-    return this.transactionsService.updateNote(
-      id,
-      req.user.userId,
-      null,
-    ) as unknown as TransactionResponseDto;
+    return this.transactionsService.updateNote(id, req.user.userId, null);
   }
 
   @Patch(':id/tags')
-  @ApiOperation({ summary: 'Replace the tag list on a transaction (owner only)' })
+  @ApiOperation({
+    summary: 'Replace the tag list on a transaction (owner only)',
+  })
   @ApiParam({ name: 'id', description: 'Transaction UUID' })
   @ApiBody({ type: UpdateTagsDto })
-  @ApiResponse({ status: 200, description: 'Tags updated', type: TransactionResponseDto })
-  @ApiResponse({ status: 400, description: 'More than 10 tags or a tag exceeds 30 chars' })
-  @ApiResponse({ status: 403, description: 'Forbidden - not the transaction owner' })
+  @ApiResponse({
+    status: 200,
+    description: 'Tags updated',
+    type: TransactionResponseDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'More than 10 tags or a tag exceeds 30 chars',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Forbidden - not the transaction owner',
+  })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   async updateTags(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() body: UpdateTagsDto,
     @Request() req,
   ): Promise<TransactionResponseDto> {
-    return this.transactionsService.updateTags(
-      id,
-      req.user.userId,
-      body.tags,
-    ) as unknown as TransactionResponseDto;
+    return this.transactionsService.updateTags(id, req.user.userId, body.tags);
   }
 
   @Patch(':id/cancel')
@@ -348,7 +382,7 @@ export class TransactionsController {
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   @Audit('transaction.cancelled')
   async cancelTransaction(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Request() req,
   ): Promise<TransactionResponseDto> {
     return this.transactionsService.cancelTransaction(id, req.user.userId);

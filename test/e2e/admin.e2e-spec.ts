@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import * as request from 'supertest';
 import { DataSource } from 'typeorm';
 import { AppModule } from '../../src/app.module';
@@ -16,10 +17,12 @@ describe('Admin E2E Tests', () => {
   let dataSource: DataSource;
   let adminAccessToken: string;
   let regularUserAccessToken: string;
+  let jwt: JwtService;
 
   beforeAll(async () => {
     app = await createTestApp();
     dataSource = app.get(DataSource);
+    jwt = app.get(JwtService);
 
     // Set up test database
     await setupTestDatabase(dataSource);
@@ -58,10 +61,10 @@ describe('Admin E2E Tests', () => {
     adminAccessToken = adminResponse.body.accessToken;
 
     // Update user to have ADMIN role
-    await dataSource.query(
-      `UPDATE "user" SET role = $1 WHERE email = $2`,
-      ['ADMIN', adminEmail],
-    );
+    await dataSource.query(`UPDATE "user" SET role = $1 WHERE email = $2`, [
+      'ADMIN',
+      adminEmail,
+    ]);
 
     // Setup regular user
     const userEmail = 'user@example.com';
@@ -111,9 +114,7 @@ describe('Admin E2E Tests', () => {
     });
 
     it('should return 401 without authentication', async () => {
-      await request(app.getHttpServer())
-        .get('/v1/admin/metrics')
-        .expect(401);
+      await request(app.getHttpServer()).get('/v1/admin/metrics').expect(401);
     });
 
     it('should support date range filtering', async () => {
@@ -135,9 +136,10 @@ describe('Admin E2E Tests', () => {
 
       expect(response.body).toHaveProperty('data');
       expect(Array.isArray(response.body.data)).toBe(true);
-      expect(response.body).toHaveProperty('total');
-      expect(response.body).toHaveProperty('page');
-      expect(response.body).toHaveProperty('limit');
+      expect(response.body).toHaveProperty('meta');
+      expect(response.body.meta).toHaveProperty('total');
+      expect(response.body.meta).toHaveProperty('page');
+      expect(response.body.meta).toHaveProperty('limit');
     });
 
     it('should return 403 for non-admin user', async () => {
@@ -148,9 +150,7 @@ describe('Admin E2E Tests', () => {
     });
 
     it('should return 401 without authentication', async () => {
-      await request(app.getHttpServer())
-        .get('/v1/admin/users')
-        .expect(401);
+      await request(app.getHttpServer()).get('/v1/admin/users').expect(401);
     });
 
     it('should support pagination', async () => {
@@ -160,8 +160,8 @@ describe('Admin E2E Tests', () => {
         .expect(200);
 
       expect(response.body).toHaveProperty('data');
-      expect(response.body.page).toBe(1);
-      expect(response.body.limit).toBe(10);
+      expect(response.body.meta.page).toBe(1);
+      expect(response.body.meta.limit).toBe(10);
     });
 
     it('should support filtering by email', async () => {
@@ -220,7 +220,7 @@ describe('Admin E2E Tests', () => {
       expect(response.body).toHaveProperty('email');
       expect(response.body).toHaveProperty('firstName');
       expect(response.body).toHaveProperty('lastName');
-      expect(response.body).toHaveProperty('kycStatus');
+      expect(response.body).toHaveProperty('role');
       expect(response.body).toHaveProperty('createdAt');
     });
 
@@ -262,7 +262,9 @@ describe('Admin E2E Tests', () => {
         return;
       }
 
-      const userId = listResponse.body.data.find(u => u.email !== 'admin@example.com')?.id;
+      const userId = listResponse.body.data.find(
+        (u) => u.email !== 'admin@example.com',
+      )?.id;
       if (!userId) return;
 
       const response = await request(app.getHttpServer())
@@ -294,6 +296,28 @@ describe('Admin E2E Tests', () => {
         .expect(403);
     });
 
+    it('rejects an ADMIN promoting an account to SUPER_ADMIN with 403', async () => {
+      const adminUser = await seedTestUser(dataSource, {
+        email: 'escalation-admin@example.com',
+        role: 'ADMIN',
+      });
+      const targetUser = await seedTestUser(dataSource, {
+        email: 'escalation-target@example.com',
+        role: 'ADMIN',
+      });
+      const adminToken = jwt.sign({
+        sub: adminUser.id,
+        email: adminUser.email,
+        role: 'ADMIN',
+      });
+
+      await request(app.getHttpServer())
+        .patch(`/v1/admin/users/${targetUser.id}/role`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ role: 'SUPER_ADMIN' })
+        .expect(403);
+    });
+
     it('should validate role value', async () => {
       const listResponse = await request(app.getHttpServer())
         .get('/v1/admin/users')
@@ -314,17 +338,61 @@ describe('Admin E2E Tests', () => {
     });
   });
 
+  describe('Admin KYC and data request query validation', () => {
+    it('rejects invalid KYC queue filters and pagination', async () => {
+      const requests = [
+        '/v1/admin/kyc?status=INVALID',
+        '/v1/admin/kyc?tier=BASIC',
+        '/v1/admin/kyc?page=0',
+        '/v1/admin/kyc?limit=101',
+      ];
+
+      for (const endpoint of requests) {
+        await request(app.getHttpServer())
+          .get(endpoint)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .expect(400);
+      }
+    });
+
+    it('validates data request filters and paginates the admin list', async () => {
+      await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?status=INVALID')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?limit=101')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+
+      const response = await request(app.getHttpServer())
+        .get('/v1/admin/data-requests?page=1&limit=5')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+
+      expect(response.body.data.meta).toEqual(
+        expect.objectContaining({ page: 1, limit: 5 }),
+      );
+    });
+
+    it('rejects invalid filters for a user data request list', async () => {
+      await request(app.getHttpServer())
+        .get(
+          '/v1/admin/users/00000000-0000-0000-0000-000000000000/data-requests?type=INVALID',
+        )
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+    });
+  });
+
   describe('Access Control', () => {
     it('should deny access to /admin/metrics without authorization', async () => {
-      await request(app.getHttpServer())
-        .get('/v1/admin/metrics')
-        .expect(401);
+      await request(app.getHttpServer()).get('/v1/admin/metrics').expect(401);
     });
 
     it('should deny access to /admin/users without authorization', async () => {
-      await request(app.getHttpServer())
-        .get('/v1/admin/users')
-        .expect(401);
+      await request(app.getHttpServer()).get('/v1/admin/users').expect(401);
     });
 
     it('should deny non-admin access with 403', async () => {

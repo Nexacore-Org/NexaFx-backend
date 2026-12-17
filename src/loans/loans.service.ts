@@ -6,7 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, In } from 'typeorm';
 import {
   LoanApplication,
   LoanStatus,
@@ -15,7 +15,10 @@ import {
   LoanRepayment,
   RepaymentStatus,
 } from './entities/loan-repayment.entity';
-import { ComplianceFlag } from './entities/compliance-flag.entity';
+import {
+  ComplianceFlag,
+  ComplianceFlagStatus,
+} from '../modules/compliance/entities/compliance-flag.entity';
 import { CreditScoringService } from './credit-scoring.service';
 import { UsersService } from '../users/users.service';
 import {
@@ -34,7 +37,8 @@ import {
   LedgerAccountType,
   LedgerDirection,
 } from '../ledger/entities/ledger-entry.entity';
-import { UserKycTier } from '../users/user.entity';
+import { User, UserKycTier } from '../users/user.entity';
+import Decimal from 'decimal.js';
 
 const MIN_CREDIT_SCORE = 40;
 const DAILY_PENALTY_RATE = 0.005;
@@ -121,14 +125,23 @@ export class LoansService {
     userId: string,
     loanId: string,
     dto: RepayLoanDto,
-  ): Promise<{ message: string; repayment: LoanRepayment }> {
+  ): Promise<{
+    message: string;
+    repayment: LoanRepayment;
+    amountApplied: number;
+  }> {
     const loan = await this.loanRepo.findOne({
       where: { id: loanId, userId },
       relations: ['repayments'],
     });
     if (!loan) throw new NotFoundException('Loan not found');
-    if (loan.status !== LoanStatus.ACTIVE) {
-      throw new BadRequestException('Only ACTIVE loans can be repaid');
+    if (
+      loan.status !== LoanStatus.ACTIVE &&
+      loan.status !== LoanStatus.DEFAULTED
+    ) {
+      throw new BadRequestException(
+        'Only ACTIVE or DEFAULTED loans can be repaid',
+      );
     }
 
     const user = await this.usersService.findById(userId);
@@ -141,7 +154,6 @@ export class LoansService {
       );
     }
 
-    // Find the earliest unpaid repayment
     const pendingRepayments = loan.repayments
       .filter(
         (r) =>
@@ -155,66 +167,118 @@ export class LoansService {
       throw new BadRequestException('No outstanding repayments');
     }
 
-    const repayment = pendingRepayments[0];
-    const remainingDue =
-      parseFloat(repayment.totalDue) - parseFloat(repayment.paidAmount);
-
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      const payAmount = Math.min(dto.amount, remainingDue);
-      const newPaidAmount = parseFloat(repayment.paidAmount) + payAmount;
-
-      repayment.paidAmount = newPaidAmount.toFixed(8);
-      repayment.status =
-        newPaidAmount >= parseFloat(repayment.totalDue) - 0.000000005
-          ? RepaymentStatus.PAID
-          : RepaymentStatus.PARTIAL;
-
-      if (repayment.status === RepaymentStatus.PAID) {
-        repayment.paidAt = new Date();
+      const lockedRepayments = await queryRunner.manager.find(LoanRepayment, {
+        where: { id: In(pendingRepayments.map((r) => r.id)) },
+        order: { dueDate: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (lockedRepayments.length === 0) {
+        throw new BadRequestException('No outstanding repayments');
       }
 
-      await queryRunner.manager.save(LoanRepayment, repayment);
+      const lockedUser = await queryRunner.manager.findOne(User, {
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('User not found');
+      }
 
-      // Debit user balance
-      const newBalance = balance - payAmount;
+      const freshBalance = parseFloat(
+        (lockedUser.balances?.['XLM'] ?? 0).toString(),
+      );
+      if (freshBalance < dto.amount) {
+        throw new BadRequestException(
+          `Insufficient XLM balance. Available: ${freshBalance}, required: ${dto.amount}`,
+        );
+      }
+
+      let remainingPayment = dto.amount;
+      let amountApplied = 0;
+      let lastRepayment = lockedRepayments[0];
+
+      for (const lockedRepayment of lockedRepayments) {
+        if (remainingPayment <= 0) break;
+        if (
+          lockedRepayment.status === RepaymentStatus.PAID ||
+          lockedRepayment.status === RepaymentStatus.WAIVED
+        ) {
+          continue;
+        }
+
+        const totalDue = parseFloat(lockedRepayment.totalDue);
+        const paidAmount = parseFloat(lockedRepayment.paidAmount);
+        const remainingDue = totalDue - paidAmount;
+        if (remainingDue <= 0) continue;
+
+        const payAmount = Math.min(remainingPayment, remainingDue);
+        const newPaidAmount = paidAmount + payAmount;
+        const wasOverdue =
+          lockedRepayment.status === RepaymentStatus.OVERDUE;
+
+        lockedRepayment.paidAmount = newPaidAmount.toFixed(8);
+        lockedRepayment.status = new Decimal(newPaidAmount).gte(
+          new Decimal(totalDue),
+        )
+          ? RepaymentStatus.PAID
+          : wasOverdue
+            ? RepaymentStatus.OVERDUE
+            : RepaymentStatus.PARTIAL;
+
+        if (lockedRepayment.status === RepaymentStatus.PAID) {
+          lockedRepayment.paidAt = new Date();
+        }
+
+        await queryRunner.manager.save(LoanRepayment, lockedRepayment);
+
+        const tx = queryRunner.manager.create(Transaction, {
+          userId,
+          type: TransactionType.LOAN_REPAYMENT,
+          amount: payAmount.toFixed(8),
+          currency: 'XLM',
+          status: TransactionStatus.SUCCESS,
+          metadata: { loanId, repaymentId: lockedRepayment.id },
+        });
+        const savedTx = await queryRunner.manager.save(Transaction, tx);
+
+        await queryRunner.manager.save(LedgerEntry, [
+          queryRunner.manager.create(LedgerEntry, {
+            transactionId: savedTx.id,
+            accountType: LedgerAccountType.USER,
+            direction: LedgerDirection.DEBIT,
+            amount: payAmount.toFixed(8),
+            currency: 'XLM',
+          }),
+          queryRunner.manager.create(LedgerEntry, {
+            transactionId: savedTx.id,
+            accountType: LedgerAccountType.PLATFORM_ASSET,
+            direction: LedgerDirection.CREDIT,
+            amount: payAmount.toFixed(8),
+            currency: 'XLM',
+          }),
+        ]);
+
+        remainingPayment -= payAmount;
+        amountApplied += payAmount;
+        lastRepayment = lockedRepayment;
+      }
+
+      if (amountApplied <= 0) {
+        throw new BadRequestException('No outstanding repayments');
+      }
+
       await queryRunner.manager.update('users', userId, {
-        balances: { ...user.balances, XLM: newBalance },
+        balances: {
+          ...lockedUser.balances,
+          XLM: freshBalance - amountApplied,
+        },
       });
 
-      // Create internal transaction record
-      const tx = queryRunner.manager.create(Transaction, {
-        userId,
-        type: TransactionType.LOAN_REPAYMENT,
-        amount: payAmount.toFixed(8),
-        currency: 'XLM',
-        status: TransactionStatus.SUCCESS,
-        metadata: { loanId, repaymentId: repayment.id },
-      });
-      const savedTx = await queryRunner.manager.save(Transaction, tx);
-
-      // Ledger: USER DEBIT + PLATFORM_ASSET CREDIT
-      await queryRunner.manager.save(LedgerEntry, [
-        queryRunner.manager.create(LedgerEntry, {
-          transactionId: savedTx.id,
-          accountType: LedgerAccountType.USER,
-          direction: LedgerDirection.DEBIT,
-          amount: payAmount.toFixed(8),
-          currency: 'XLM',
-        }),
-        queryRunner.manager.create(LedgerEntry, {
-          transactionId: savedTx.id,
-          accountType: LedgerAccountType.PLATFORM_ASSET,
-          direction: LedgerDirection.CREDIT,
-          amount: payAmount.toFixed(8),
-          currency: 'XLM',
-        }),
-      ]);
-
-      // Check if all repayments are paid
       const allRepayments = await queryRunner.manager.find(LoanRepayment, {
         where: { loanId },
       });
@@ -223,17 +287,29 @@ export class LoansService {
           r.status === RepaymentStatus.PAID ||
           r.status === RepaymentStatus.WAIVED,
       );
+      const hasOverdue = allRepayments.some(
+        (r) => r.status === RepaymentStatus.OVERDUE,
+      );
 
       if (allPaid) {
         await queryRunner.manager.update(LoanApplication, loanId, {
           status: LoanStatus.REPAID,
         });
         loan.status = LoanStatus.REPAID;
+      } else if (loan.status === LoanStatus.DEFAULTED && !hasOverdue) {
+        await queryRunner.manager.update(LoanApplication, loanId, {
+          status: LoanStatus.ACTIVE,
+        });
+        loan.status = LoanStatus.ACTIVE;
       }
 
       await queryRunner.commitTransaction();
 
-      return { message: 'Repayment recorded successfully', repayment };
+      return {
+        message: 'Repayment recorded successfully',
+        repayment: lastRepayment,
+        amountApplied,
+      };
     } catch (err) {
       await queryRunner.rollbackTransaction();
       throw err;
@@ -279,6 +355,16 @@ export class LoansService {
     await queryRunner.startTransaction();
 
     try {
+      // The PENDING check above ran on an unlocked read, so re-read the row
+      // under a write lock: two concurrent approvals must not both disburse.
+      const lockedLoan = await queryRunner.manager.findOne(LoanApplication, {
+        where: { id: loanId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedLoan || lockedLoan.status !== LoanStatus.PENDING) {
+        throw new BadRequestException('Only PENDING loans can be approved');
+      }
+
       const now = new Date();
       const dueDate = new Date(
         now.getTime() + loan.termDays * 24 * 60 * 60 * 1000,
@@ -294,13 +380,21 @@ export class LoansService {
 
       await queryRunner.manager.save(LoanApplication, loan);
 
-      // Credit user balance (LOAN_DISBURSEMENT)
+      // Credit the balance computed from the locked user row
+      const lockedUser = await queryRunner.manager.findOne(User, {
+        where: { id: loan.userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('Loan applicant not found');
+      }
+
       const currentBalance = parseFloat(
-        (user.balances?.['XLM'] ?? 0).toString(),
+        (lockedUser.balances?.['XLM'] ?? 0).toString(),
       );
       const newBalance = currentBalance + dto.approvedAmount;
       await queryRunner.manager.update('users', loan.userId, {
-        balances: { ...user.balances, XLM: newBalance },
+        balances: { ...lockedUser.balances, XLM: newBalance },
       });
 
       // Create internal transaction record for disbursement
@@ -377,7 +471,9 @@ export class LoansService {
     const dueRepayments = await this.repaymentRepo
       .createQueryBuilder('r')
       .innerJoinAndSelect('r.loan', 'loan')
-      .where('r.status = :status', { status: RepaymentStatus.SCHEDULED })
+      .where('r.status IN (:...statuses)', {
+        statuses: [RepaymentStatus.SCHEDULED, RepaymentStatus.OVERDUE],
+      })
       .andWhere('r.dueDate <= :today', { today })
       .getMany();
 
@@ -400,17 +496,43 @@ export class LoansService {
 
     for (const repayment of overdueRepayments) {
       try {
+        // A defaulted loan stops accruing: the borrower must not face a debt
+        // that grows forever.
+        if (repayment.loan?.status === LoanStatus.DEFAULTED) {
+          continue;
+        }
+
+        const now = new Date();
+
+        // At most one penalty per calendar day, however often the cron runs.
+        if (
+          repayment.lastPenaltyAppliedAt &&
+          this.isSameUtcDay(repayment.lastPenaltyAppliedAt, now)
+        ) {
+          continue;
+        }
+
         const overdueSince = await this.getOverdueSinceDays(repayment);
 
-        // Apply daily penalty on the outstanding amount
-        const outstanding =
-          parseFloat(repayment.totalDue) - parseFloat(repayment.paidAmount);
-        const dailyPenalty = outstanding * DAILY_PENALTY_RATE;
-        const newPenalty = parseFloat(repayment.penaltyAmount) + dailyPenalty;
-        const newTotalDue = parseFloat(repayment.totalDue) + dailyPenalty;
+        // Penalise principal + interest only: charging a percentage of
+        // totalDue made each run compound on the penalties of the last.
+        const base = Decimal.max(
+          new Decimal(repayment.totalDue)
+            .minus(repayment.penaltyAmount)
+            .minus(repayment.paidAmount),
+          0,
+        );
+        const dailyPenalty = base
+          .mul(DAILY_PENALTY_RATE)
+          .toDecimalPlaces(8, Decimal.ROUND_HALF_UP);
 
-        repayment.penaltyAmount = newPenalty.toFixed(8);
-        repayment.totalDue = newTotalDue.toFixed(8);
+        repayment.penaltyAmount = new Decimal(repayment.penaltyAmount)
+          .plus(dailyPenalty)
+          .toFixed(8);
+        repayment.totalDue = new Decimal(repayment.totalDue)
+          .plus(dailyPenalty)
+          .toFixed(8);
+        repayment.lastPenaltyAppliedAt = now;
         await this.repaymentRepo.save(repayment);
 
         // After 7 days: default the loan
@@ -425,6 +547,15 @@ export class LoansService {
     }
   }
 
+  /** True when both timestamps fall on the same UTC calendar day. */
+  private isSameUtcDay(a: Date, b: Date): boolean {
+    return (
+      a.getUTCFullYear() === b.getUTCFullYear() &&
+      a.getUTCMonth() === b.getUTCMonth() &&
+      a.getUTCDate() === b.getUTCDate()
+    );
+  }
+
   // ── Private helpers ────────────────────────────────────────────────────────
 
   private buildRepaymentSchedule(
@@ -432,19 +563,32 @@ export class LoansService {
     dto: AdminApproveLoanDto,
   ): Partial<LoanRepayment>[] {
     const instalments = loan.termDays === 30 ? 1 : loan.termDays / 30;
-    const principal = dto.approvedAmount / instalments;
-    const annualRate = dto.interestRatePercent / 100;
-    const monthlyRate = annualRate / 12;
-    const interestPerInstalment = dto.approvedAmount * monthlyRate;
+    const principalTotal = new Decimal(dto.approvedAmount);
+    // Every instalment but the last is rounded down; the last one takes the
+    // remainder, so the principal sums to exactly the approved amount
+    // (3 x 33.33333333 !== 100).
+    const principalPerInstalment = principalTotal
+      .div(instalments)
+      .toDecimalPlaces(8, Decimal.ROUND_DOWN);
+    const monthlyRate = new Decimal(dto.interestRatePercent).div(100).div(12);
+    const interestPerInstalment = principalTotal
+      .mul(monthlyRate)
+      .toDecimalPlaces(8, Decimal.ROUND_HALF_UP);
 
     const repayments: Partial<LoanRepayment>[] = [];
     const startDate = new Date();
+    let allocated = new Decimal(0);
 
     for (let i = 1; i <= instalments; i++) {
       const dueDate = new Date(
         startDate.getTime() + i * 30 * 24 * 60 * 60 * 1000,
       );
-      const totalDue = principal + interestPerInstalment;
+      const isLastInstalment = i === instalments;
+      const principal = isLastInstalment
+        ? principalTotal.minus(allocated)
+        : principalPerInstalment;
+      allocated = allocated.plus(principal);
+      const totalDue = principal.plus(interestPerInstalment);
 
       repayments.push({
         loanId: loan.id,
@@ -456,6 +600,7 @@ export class LoansService {
         paidAmount: '0.00000000',
         status: RepaymentStatus.SCHEDULED,
         paidAt: null,
+        lastPenaltyAppliedAt: null,
       });
     }
 
@@ -464,7 +609,12 @@ export class LoansService {
 
   private async autoDebitRepayment(repayment: LoanRepayment): Promise<void> {
     const loan = repayment.loan;
-    if (loan.status !== LoanStatus.ACTIVE) return;
+    if (
+      loan.status !== LoanStatus.ACTIVE &&
+      loan.status !== LoanStatus.DEFAULTED
+    ) {
+      return;
+    }
 
     const user = await this.usersService.findById(loan.userId);
     if (!user) return;
@@ -488,9 +638,33 @@ export class LoansService {
     await queryRunner.startTransaction();
 
     try {
-      const newBalance = balance - amountDue;
+      // Lock the user row, then debit the fresh balance: the read above is
+      // stale when an auto-debit and a manual repayment overlap.
+      const lockedUser = await queryRunner.manager.findOne(User, {
+        where: { id: loan.userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        await queryRunner.rollbackTransaction();
+        return;
+      }
+
+      const freshBalance = parseFloat(
+        (lockedUser.balances?.['XLM'] ?? 0).toString(),
+      );
+      if (freshBalance < amountDue) {
+        await queryRunner.rollbackTransaction();
+        repayment.status = RepaymentStatus.OVERDUE;
+        await this.repaymentRepo.save(repayment);
+        this.logger.warn(
+          `Repayment ${repayment.id} marked OVERDUE — insufficient balance`,
+        );
+        return;
+      }
+
+      const newBalance = freshBalance - amountDue;
       await queryRunner.manager.update('users', loan.userId, {
-        balances: { ...user.balances, XLM: newBalance },
+        balances: { ...lockedUser.balances, XLM: newBalance },
       });
 
       // Transaction record
@@ -536,10 +710,18 @@ export class LoansService {
           r.status === RepaymentStatus.PAID ||
           r.status === RepaymentStatus.WAIVED,
       );
+      const hasOverdue = allRepayments.some(
+        (r) => r.status === RepaymentStatus.OVERDUE,
+      );
       if (allPaid) {
         await queryRunner.manager.update(LoanApplication, loan.id, {
           status: LoanStatus.REPAID,
         });
+      } else if (loan.status === LoanStatus.DEFAULTED && !hasOverdue) {
+        await queryRunner.manager.update(LoanApplication, loan.id, {
+          status: LoanStatus.ACTIVE,
+        });
+        loan.status = LoanStatus.ACTIVE;
       }
 
       await queryRunner.commitTransaction();
@@ -568,9 +750,13 @@ export class LoansService {
     await this.complianceFlagRepo.save(
       this.complianceFlagRepo.create({
         userId: loan.userId,
-        reason: `Loan ${loan.id} defaulted after ${DEFAULT_AFTER_OVERDUE_DAYS} days overdue`,
-        entityId: loan.id,
-        isResolved: false,
+        rule: 'LOAN_DEFAULT',
+        riskScore: 50,
+        details: {
+          loanId: loan.id,
+          reason: `Loan ${loan.id} defaulted after ${DEFAULT_AFTER_OVERDUE_DAYS} days overdue`,
+        },
+        status: ComplianceFlagStatus.OPEN,
       }),
     );
 

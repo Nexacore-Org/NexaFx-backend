@@ -1,17 +1,20 @@
-// OAuth feature implementation
+﻿// OAuth feature implementation
 import {
+  Inject,
   Injectable,
   UnauthorizedException,
   ConflictException,
   BadRequestException,
   UnprocessableEntityException,
+  ForbiddenException,
 } from '@nestjs/common';
-import { ThrottlerException } from '@nestjs/throttler';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan } from 'typeorm';
+import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
+import type Redis from 'ioredis';
 import { UsersService } from '../users/users.service';
 import { OtpsService } from '../otps/otps.service';
 import { OtpType } from '../otps/otp.entity';
@@ -38,11 +41,24 @@ import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AuditAction } from '../audit-logs/enums/audit-action.enum';
 import { ReferralsService } from '../referrals/referrals.service';
 import { TwoFactorService } from '../two-factor/two-factor.service';
+import { OAuthCodeService } from './oauth-code.service';
 import { WalletsService } from '../wallets/wallets.service';
 import { OAuthAccount, OAuthProvider } from './entities/oauth-account.entity';
 import { I18nService } from 'nestjs-i18n';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
+import { GdprService } from '../modules/gdpr/gdpr.service';
+import { REDIS_CLIENT } from '../modules/redis/redis.constants';
+
+const PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS = 60 * 60;
+const PASSWORD_RESET_RATE_LIMIT_MAX_ATTEMPTS = 3;
+const PASSWORD_RESET_RATE_LIMIT_SCRIPT = `
+  local attempts = redis.call('INCR', KEYS[1])
+  if attempts == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+  end
+  return attempts
+`;
 
 @Injectable()
 export class AuthService {
@@ -61,11 +77,66 @@ export class AuthService {
     private readonly walletsService: WalletsService,
     private readonly i18nService: I18nService,
     private readonly activityFeedService: UnifiedActivityFeedService,
+    private readonly gdprService: GdprService,
+    private readonly oauthCodeService: OAuthCodeService,
     @InjectRepository(PasswordResetAttempt)
     private readonly passwordResetAttemptRepository: Repository<PasswordResetAttempt>,
     @InjectRepository(OAuthAccount)
     private readonly oauthAccountRepository: Repository<OAuthAccount>,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
+
+  /**
+   * Account lockout helpers.
+   *
+   * Wrong passwords were never counted, so password guessing was limited only
+   * by the per-IP throttle; and the OTP counter was a read-modify-write on a
+   * stale entity, so parallel guesses all wrote the same value.
+   */
+  private getMaxLoginAttempts(): number {
+    const parsed = parseInt(
+      this.configService.get<string>('AUTH_MAX_LOGIN_ATTEMPTS') ?? '5',
+      10,
+    );
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+  }
+
+  private getLockoutDurationMinutes(): number {
+    const parsed = parseInt(
+      this.configService.get<string>('AUTH_LOCKOUT_DURATION_MINUTES') ?? '15',
+      10,
+    );
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 15;
+  }
+
+  /**
+   * Account state gate for every path that issues a token or sends an OTP.
+   *
+   * JwtStrategy rejects suspended, deleted and deactivated accounts at request
+   * time, but token issuance did not: suspended and soft-deleted users still
+   * received OTP emails and fresh token pairs that were then refused, and
+   * refreshAccessToken kept minting tokens for deleted accounts.
+   */
+  private assertAccountUsable(user: {
+    isVerified: boolean;
+    isActive: boolean;
+    isSuspended: boolean;
+    isDeleted: boolean;
+  }): void {
+    if (user.isDeleted) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+    if (user.isSuspended) {
+      throw new ForbiddenException('Account is suspended');
+    }
+    if (!user.isActive) {
+      throw new ForbiddenException('Account is deactivated');
+    }
+  }
+
+  private isLockedOut(user: { lockedUntil: Date | null }): boolean {
+    return !!user.lockedUntil && new Date() < user.lockedUntil;
+  }
 
   async login(
     loginDto: LoginDto,
@@ -76,7 +147,32 @@ export class AuthService {
     const genericMessage =
       'If an account exists with this email, an OTP has been sent.';
 
-    if (!user || !user.isVerified || !user.isActive) {
+    // Locked accounts get the same generic answer as an unknown one, so the
+    // response does not reveal that the address exists.
+    if (user && this.isLockedOut(user)) {
+      await this.simulateProcessingDelay();
+
+      await this.auditLogsService.logAuthEvent(
+        user.id,
+        AuditAction.FAILED_LOGIN,
+        {
+          email: loginDto.email,
+          reason: 'Account locked',
+          ip: ipAddress,
+          device: userAgent,
+        },
+      );
+
+      return { message: genericMessage };
+    }
+
+    if (
+      !user ||
+      !user.isVerified ||
+      !user.isActive ||
+      user.isSuspended ||
+      user.isDeleted
+    ) {
       await this.simulateProcessingDelay();
 
       // Log failed login attempt
@@ -102,7 +198,7 @@ export class AuthService {
         AuditAction.FAILED_LOGIN,
         {
           email: loginDto.email,
-          reason: 'OAuth-only account — no password set',
+          reason: 'OAuth-only account â€” no password set',
           ip: ipAddress,
           device: userAgent,
         },
@@ -119,6 +215,12 @@ export class AuthService {
     if (!isPasswordValid) {
       // simulateProcessingDelay is NOT needed here as bcrypt.compare was already executed
       // and taking the required time.
+
+      await this.usersService.incrementFailedLoginAttempts(
+        user.id,
+        this.getMaxLoginAttempts(),
+        this.getLockoutDurationMinutes(),
+      );
 
       // Log failed login attempt
       await this.auditLogsService.logAuthEvent(
@@ -162,17 +264,32 @@ export class AuthService {
   ): Promise<{ message: string }> {
     const user = await this.usersService.findByEmail(loginDto.email);
 
-    if (!user || !user.isVerified) {
+    // loginV2 checked only isVerified, so a deactivated account could still
+    // receive an OTP here while v1 refused it.
+    if (
+      !user ||
+      !user.isVerified ||
+      !user.isActive ||
+      user.isSuspended ||
+      user.isDeleted
+    ) {
       await this.simulateProcessingDelay();
       throw new UnauthorizedException(
-        this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang })
+        this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang }),
+      );
+    }
+
+    if (this.isLockedOut(user)) {
+      await this.simulateProcessingDelay();
+      throw new UnauthorizedException(
+        this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang }),
       );
     }
 
     if (!user.password) {
       await this.simulateProcessingDelay();
       throw new UnauthorizedException(
-        this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang })
+        this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang }),
       );
     }
 
@@ -183,6 +300,24 @@ export class AuthService {
 
     if (!isPasswordValid) {
       await this.simulateProcessingDelay();
+
+      await this.usersService.incrementFailedLoginAttempts(
+        user.id,
+        this.getMaxLoginAttempts(),
+        this.getLockoutDurationMinutes(),
+      );
+
+      await this.auditLogsService.logAuthEvent(
+        user.id,
+        AuditAction.FAILED_LOGIN,
+        {
+          email: loginDto.email,
+          reason: 'Invalid password',
+          ip: ipAddress,
+          device: userAgent,
+        },
+      );
+
       throw new UnauthorizedException(
         this.i18nService.translate('auth.INVALID_CREDENTIALS', { lang }),
       );
@@ -195,7 +330,9 @@ export class AuthService {
       otp,
     });
 
-    return { message: this.i18nService.translate('auth.LOGIN_OTP_SENT', { lang }) };
+    return {
+      message: this.i18nService.translate('auth.LOGIN_OTP_SENT', { lang }),
+    };
   }
 
   async verifyLoginOtp(
@@ -204,7 +341,7 @@ export class AuthService {
     userAgent?: string,
   ): Promise<any> {
     const user = await this.usersService.findByEmail(verifyDto.email);
-    if (!user || !user.isVerified || !user.isActive) {
+    if (!user || !user.isVerified) {
       // Log failed OTP verification
       await this.auditLogsService.logAuthEvent(
         undefined,
@@ -220,6 +357,8 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    this.assertAccountUsable(user);
+
     await this.otpsService.validateOtp(user, verifyDto.otp, OtpType.LOGIN);
     await this.usersService.updateByUserId(user.id, {
       failedLoginAttempts: 0,
@@ -233,6 +372,8 @@ export class AuthService {
           email: user.email,
           role: user.role,
           authStage: 'partial_auth',
+          typ: 'partial_auth',
+          tokenVersion: user.tokenVersion ?? 0,
         },
         {
           expiresIn: '5m',
@@ -287,7 +428,11 @@ export class AuthService {
       throw new UnauthorizedException('Invalid or expired two-factor token');
     }
 
-    if (decoded.authStage !== 'partial_auth') {
+    if (
+      decoded.authStage !== 'partial_auth' ||
+      decoded.typ !== 'partial_auth' ||
+      decoded.tokenVersion === undefined
+    ) {
       throw new UnauthorizedException('Invalid two-factor token');
     }
 
@@ -296,6 +441,10 @@ export class AuthService {
     if (!user || !user.isVerified || !user.isTwoFactorEnabled) {
       throw new UnauthorizedException('Invalid two-factor verification state');
     }
+    if (decoded.tokenVersion !== (user.tokenVersion ?? 0)) {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    this.assertAccountUsable(user);
 
     const isValid = await this.twoFactorService.verifyTotpCode(
       user.id,
@@ -347,13 +496,17 @@ export class AuthService {
     const user = await this.usersService.findByEmail(forgotDto.email);
     const genericMessage =
       'If an account exists with this email, password reset instructions have been sent.';
+    const withinLimit = await this.checkPasswordResetRateLimit(forgotDto.email);
 
-    if (!user || !user.isVerified) {
+    if (!user || !user.isVerified || !withinLimit) {
       await this.simulateProcessingDelay();
       return { message: genericMessage };
     }
 
-    await this.checkPasswordResetRateLimit(forgotDto.email, ipAddress);
+    await this.passwordResetAttemptRepository.save({
+      email: forgotDto.email.toLowerCase().trim(),
+      ipAddress: ipAddress || null,
+    });
 
     const otp = await this.otpsService.generateOtp(
       user,
@@ -394,15 +547,23 @@ export class AuthService {
       resetDto.otp,
       OtpType.PASSWORD_RESET,
     );
+    if (
+      user.password &&
+      (await bcrypt.compare(resetDto.newPassword, user.password))
+    ) {
+      throw new BadRequestException(
+        'New password must be different from current password',
+      );
+    }
     await this.usersService.updateByUserId(user.id, {
       failedLoginAttempts: 0,
       lockedUntil: null,
     });
     await this.usersService.updatePassword(user.id, resetDto.newPassword);
+    await this.usersService.bumpTokenVersion(user.id);
     await this.refreshTokensService.revokeAllUserTokens(user.id);
     await this.otpsService.invalidateAllUserOtps(user.id);
 
-    // Log password reset completion
     await this.auditLogsService.logAuthEvent(
       user.id,
       AuditAction.PASSWORD_RESET_COMPLETE,
@@ -427,16 +588,30 @@ export class AuthService {
   ): Promise<{ message: string }> {
     const user = await this.usersService.findById(userId);
     if (!user) throw new UnauthorizedException('User not found');
-    
-    const isPasswordValid = await bcrypt.compare(dto.oldPassword, user.password);
-    if (!isPasswordValid) throw new UnauthorizedException('Invalid current password');
-    
+
+    if (!user.password) {
+      throw new UnauthorizedException('No password set for this account');
+    }
+
+    const isPasswordValid = await bcrypt.compare(
+      dto.oldPassword,
+      user.password,
+    );
+    if (!isPasswordValid)
+      throw new UnauthorizedException('Invalid current password');
+
+    if (await bcrypt.compare(dto.newPassword, user.password)) {
+      throw new BadRequestException(
+        'New password must be different from current password',
+      );
+    }
+
     await this.usersService.updatePassword(user.id, dto.newPassword);
-    
-    // Security Fix: Redis key purge and session cleanup
+    await this.usersService.bumpTokenVersion(user.id);
+
     await this.refreshTokensService.revokeAllUserTokens(user.id);
     await this.otpsService.invalidateAllUserOtps(user.id);
-    
+
     await this.auditLogsService.logAuthEvent(
       user.id,
       AuditAction.PASSWORD_RESET_COMPLETE,
@@ -446,33 +621,42 @@ export class AuthService {
         device: userAgent,
       },
     );
-    
+
     return { message: 'Password changed successfully' };
   }
 
   async refreshAccessToken(refreshToken: string): Promise<{
     accessToken: string;
     expiresIn: number;
+    refreshToken: string;
   }> {
     const tokenEntity =
-      await this.refreshTokensService.validateRefreshToken(refreshToken);
+      await this.refreshTokensService.rotateRefreshToken(refreshToken);
     const user = await this.usersService.findById(tokenEntity.userId);
 
-    if (!user || !user.isVerified || !user.isActive) {
+    if (!user || !user.isVerified) {
       throw new UnauthorizedException('Invalid refresh token');
     }
+
+    this.assertAccountUsable(user);
 
     const payload: JwtPayload = {
       sub: user.id,
       email: user.email,
       role: user.role,
+      tokenVersion: user.tokenVersion ?? 0,
     };
 
     const accessToken = this.jwtService.sign(payload);
+    const newRefreshToken = await this.refreshTokensService.createRefreshToken(
+      user.id,
+      tokenEntity.familyId,
+    );
     const expiresIn = this.getAccessTokenExpirySeconds();
 
     return {
       accessToken,
+      refreshToken: newRefreshToken,
       expiresIn,
     };
   }
@@ -490,18 +674,18 @@ export class AuthService {
     // Check if email already exists
     const existingUser = await this.usersService.findByEmail(normalizedEmail);
 
-    if (existingUser) {
-      if (existingUser.isVerified) {
-        // Email already registered and verified - return generic message to prevent enumeration
-        await this.simulateProcessingDelay(signupDto.password);
-        return { message: genericMessage };
-      } else {
-        // Unverified user exists - delete and allow re-signup
-        await this.usersService.deleteById(existingUser.id);
-      }
+    const pendingUser =
+      existingUser && !existingUser.isVerified ? existingUser : null;
+
+    if (existingUser && existingUser.isVerified) {
+      // Email already registered and verified - return generic message to prevent enumeration
+      await this.simulateProcessingDelay(signupDto.password);
+      return { message: genericMessage };
     }
 
-    // Check phone uniqueness if provided
+    // Validation happens before any write: the previous order deleted the
+    // pending account first, so a bad phone or referral code left the user
+    // with nothing at all.
     if (signupDto.phone) {
       const existingPhone = await this.usersService.findByPhone(
         signupDto.phone,
@@ -523,6 +707,33 @@ export class AuthService {
     }
 
     const generatedReferralCode = await this.generateUniqueReferralCode();
+    if (pendingUser) {
+      // Re-signup reuses the pending row instead of destroying it, so the
+      // user keeps the same id, wallet, GDPR consent and referral, and nobody
+      // can wipe another person's in-progress registration.
+      await this.usersService.updateByUserId(pendingUser.id, {
+        password: signupDto.password
+          ? await bcrypt.hash(signupDto.password, 12)
+          : pendingUser.password,
+        firstName: signupDto.firstName || pendingUser.firstName,
+        lastName: signupDto.lastName || pendingUser.lastName,
+        phone: signupDto.phone || pendingUser.phone,
+      });
+
+      const otp = await this.otpsService.generateOtp(
+        pendingUser,
+        OtpType.SIGNUP,
+      );
+      await this.otpDeliveryService.sendOtp({
+        email: pendingUser.email,
+        type: OtpType.SIGNUP,
+        otp,
+      });
+
+      return {
+        message: 'A verification code has been sent to the pending account',
+      };
+    }
 
     // Generate Stellar wallet using blockchain module
     const wallet = await this.stellarService.generateWallet();
@@ -543,7 +754,8 @@ export class AuthService {
       referredBy,
       consentGdpr: signupDto.consentGdpr,
       consentGdprAt: new Date(),
-      consentGdprVersion: this.configService.get<string>('PRIVACY_POLICY_VERSION') || '1.0',
+      consentGdprVersion:
+        this.configService.get<string>('PRIVACY_POLICY_VERSION') || '1.0',
     });
 
     if (signupDto.consentGdpr) {
@@ -609,6 +821,7 @@ export class AuthService {
       sub: user.id,
       email: user.email,
       role: user.role,
+      tokenVersion: user.tokenVersion ?? 0,
     };
 
     const accessToken = this.jwtService.sign(payload);
@@ -647,6 +860,22 @@ export class AuthService {
       return { message: genericMessage };
     }
 
+    // Per-address cooldown. The route is unauthenticated and every accepted
+    // call sends an email and, when the user has a phone, an SMS, so the
+    // per-IP throttle alone still allowed a targeted mail-bomb or SMS-spend
+    // run against one address.
+    const cooldownSeconds = this.getResendCooldownSeconds();
+    const cooldownSet = await this.redis.set(
+      `auth:signup:resend:${user.id}`,
+      '1',
+      'EX',
+      cooldownSeconds,
+      'NX',
+    );
+    if (cooldownSet !== 'OK') {
+      return { message: genericMessage };
+    }
+
     // Generate and send new OTP
     const otp = await this.otpsService.generateOtp(user, OtpType.SIGNUP);
     await this.otpDeliveryService.sendOtp({
@@ -658,23 +887,38 @@ export class AuthService {
     return { message: genericMessage };
   }
 
+  private getResendCooldownSeconds(): number {
+    const parsed = parseInt(
+      this.configService.get<string>('AUTH_RESEND_COOLDOWN_SECONDS') ?? '60',
+      10,
+    );
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 60;
+  }
+
   async logout(
     userId: string,
-    tokenId?: string,
+    refreshToken: string,
     ipAddress?: string,
     userAgent?: string,
-  ): Promise<void> {
-    // If you have a logout endpoint that invalidates refresh tokens
-    if (tokenId) {
-      await this.refreshTokensService.revokeRefreshToken(tokenId);
+  ): Promise<{ message: string }> {
+    // Resolving the token first means an unknown, expired or already-revoked
+    // token is rejected before anything is written, and the ownership check
+    // stops one user from revoking somebody else's session.
+    const stored =
+      await this.refreshTokensService.validateRefreshToken(refreshToken);
+
+    if (stored.userId !== userId) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
-    // Log logout action
+    await this.refreshTokensService.revokeRefreshToken(refreshToken);
+
     await this.auditLogsService.logAuthEvent(userId, AuditAction.LOGOUT, {
-      tokenId,
       ip: ipAddress,
       device: userAgent,
     });
+
+    return { message: 'Logged out successfully' };
   }
 
   async logoutAllDevices(
@@ -682,6 +926,7 @@ export class AuthService {
     ipAddress?: string,
     userAgent?: string,
   ): Promise<void> {
+    await this.usersService.bumpTokenVersion(userId);
     await this.refreshTokensService.revokeAllUserTokens(userId);
 
     // Log logout from all devices
@@ -722,7 +967,7 @@ export class AuthService {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let code = '';
       for (let i = 0; i < codeLength; i++) {
-        code += characters[Math.floor(Math.random() * characters.length)];
+        code += characters[crypto.randomInt(characters.length)];
       }
 
       const existing = await this.usersService.findByReferralCode(code);
@@ -736,33 +981,31 @@ export class AuthService {
     );
   }
 
-  private async checkPasswordResetRateLimit(
-    email: string,
-    ipAddress?: string,
-  ): Promise<void> {
-    const windowStart = new Date();
-    windowStart.setHours(windowStart.getHours() - 1);
+  private async checkPasswordResetRateLimit(email: string): Promise<boolean> {
+    const normalizedEmail = email.toLowerCase().trim();
+    const emailHash = crypto
+      .createHash('sha256')
+      .update(normalizedEmail)
+      .digest('hex');
+    const attempts = Number(
+      await this.redis.eval(
+        PASSWORD_RESET_RATE_LIMIT_SCRIPT,
+        1,
+        `auth:password-reset:attempts:${emailHash}`,
+        PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS,
+      ),
+    );
 
-    const recentAttempts = await this.passwordResetAttemptRepository.count({
-      where: {
-        email: email.toLowerCase().trim(),
-        createdAt: MoreThan(windowStart),
-      },
-    });
-
-    if (recentAttempts >= 3) {
-      throw new ThrottlerException(
-        'Too many password reset attempts. Please try again in 1 hour.',
-      );
+    if (!Number.isSafeInteger(attempts) || attempts < 1) {
+      throw new Error('Redis returned an invalid password reset attempt count');
     }
 
-    await this.passwordResetAttemptRepository.save({
-      email: email.toLowerCase().trim(),
-      ipAddress: ipAddress || null,
-    });
+    return attempts <= PASSWORD_RESET_RATE_LIMIT_MAX_ATTEMPTS;
   }
 
-  private async simulateProcessingDelay(password: string = 'dummy_password'): Promise<void> {
+  private async simulateProcessingDelay(
+    password: string = 'dummy_password',
+  ): Promise<void> {
     // Perform a real bcrypt hash to simulate the CPU time taken by bcrypt.compare,
     // which prevents timing attacks that could reveal if a user exists.
     await bcrypt.hash(password, 10);
@@ -775,10 +1018,87 @@ export class AuthService {
     if (!user || !user.isVerified) {
       throw new UnauthorizedException('Invalid credentials');
     }
+    this.assertAccountUsable(user);
     return this.issueAuthTokens(user.id, user.email, user.role);
   }
 
-  getUserIdFromPartialAuth(token: string): string {
+  /**
+   * The post-authentication step shared by password, OTP and OAuth logins.
+   *
+   * OAuth used to call issueFullAccessToken directly, which only checked
+   * isVerified: a 2FA-enabled user got a full session, and suspended,
+   * deactivated or deleted users could still sign in through a provider.
+   */
+  async completeOAuthLogin(userId: string): Promise<{
+    requiresTwoFactor: boolean;
+  }> {
+    const user = await this.usersService.findById(userId);
+
+    if (!user || !user.isVerified) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    this.assertAccountUsable(user);
+
+    if (user.isTwoFactorEnabled) {
+      await this.auditLogsService.logAuthEvent(user.id, AuditAction.LOGIN, {
+        method: 'oauth',
+        status: '2fa_required',
+      });
+
+      return { requiresTwoFactor: true };
+    }
+
+    return { requiresTwoFactor: false };
+  }
+
+  /**
+   * Trades the one-time code from an OAuth redirect for tokens.
+   *
+   * The code is consumed on first use, so a leaked redirect URL cannot be
+   * replayed, and a 2FA-enabled user only receives the short-lived
+   * partial_auth token.
+   */
+  async exchangeOauthCode(
+    code: string,
+  ): Promise<
+    Partial<VerifyLoginOtpResponseDto> & { requiresTwoFactor?: boolean }
+  > {
+    const payload = await this.oauthCodeService.consume(code);
+
+    if (!payload) {
+      throw new UnauthorizedException('Invalid or expired OAuth code');
+    }
+
+    const user = await this.usersService.findById(payload.userId);
+    if (!user || !user.isVerified) {
+      throw new UnauthorizedException('Invalid or expired OAuth code');
+    }
+
+    this.assertAccountUsable(user);
+
+    if (payload.requiresTwoFactor || user.isTwoFactorEnabled) {
+      return {
+        requiresTwoFactor: true,
+        accessToken: this.jwtService.sign(
+          {
+            sub: user.id,
+            email: user.email,
+            role: user.role,
+            authStage: 'partial_auth',
+            typ: 'partial_auth',
+            tokenVersion: user.tokenVersion ?? 0,
+          },
+          { expiresIn: '5m' },
+        ),
+        expiresIn: 300,
+      };
+    }
+
+    return this.issueAuthTokens(user.id, user.email, user.role);
+  }
+
+  async getUserIdFromPartialAuth(token: string): Promise<string> {
     let decoded: JwtPayload & { authStage?: string };
 
     try {
@@ -787,11 +1107,24 @@ export class AuthService {
       throw new UnauthorizedException('Invalid or expired two-factor token');
     }
 
-    if (decoded.authStage !== 'partial_auth') {
+    if (
+      decoded.authStage !== 'partial_auth' ||
+      decoded.typ !== 'partial_auth' ||
+      decoded.tokenVersion === undefined
+    ) {
       throw new UnauthorizedException('Invalid two-factor token');
     }
 
-    return decoded.sub;
+    const user = await this.usersService.findById(decoded.sub);
+    if (!user || !user.isVerified || !user.isTwoFactorEnabled) {
+      throw new UnauthorizedException('Invalid two-factor verification state');
+    }
+    if (decoded.tokenVersion !== (user.tokenVersion ?? 0)) {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    this.assertAccountUsable(user);
+
+    return user.id;
   }
 
   async handleOAuthLogin(params: {
@@ -831,6 +1164,16 @@ export class AuthService {
     const user = await this.usersService.findByEmail(normalizedEmail);
 
     if (user) {
+      // Linking by email alone hands the account to whoever can present that
+      // address on the provider. Only an already-verified local address may be
+      // attached automatically; anything else has to go through an explicit,
+      // authenticated link.
+      if (!user.isEmailVerified) {
+        throw new ConflictException(
+          'An account with this email already exists but its address is not verified. Sign in with your password and link the provider from your profile.',
+        );
+      }
+
       await this.oauthAccountRepository.save(
         this.oauthAccountRepository.create({
           userId: user.id,
@@ -903,7 +1246,13 @@ export class AuthService {
     await this.oauthAccountRepository.delete(account.id);
   }
 
-  async setPassword(userId: string, newPassword: string): Promise<void> {
+  async setPassword(
+    userId: string,
+    newPassword: string,
+    otp: string,
+    ipAddress?: string,
+    userAgent?: string,
+  ): Promise<void> {
     const user = await this.usersService.findById(userId);
     if (!user) {
       throw new UnauthorizedException('User not found');
@@ -913,7 +1262,22 @@ export class AuthService {
       throw new BadRequestException('User already has a password set');
     }
 
+    await this.otpsService.validateOtp(user, otp, OtpType.PASSWORD_RESET);
+
     await this.usersService.updatePassword(userId, newPassword);
+    await this.usersService.bumpTokenVersion(user.id);
+    await this.refreshTokensService.revokeAllUserTokens(user.id);
+    await this.otpsService.invalidateAllUserOtps(user.id);
+
+    await this.auditLogsService.logAuthEvent(
+      user.id,
+      AuditAction.PASSWORD_RESET_COMPLETE,
+      {
+        reason: 'User set password for OAuth-only account',
+        ip: ipAddress,
+        device: userAgent,
+      },
+    );
   }
 
   private async issueAuthTokens(
@@ -922,7 +1286,13 @@ export class AuthService {
     role: string,
   ): Promise<VerifyLoginOtpResponseDto> {
     const user = await this.usersService.findById(userId);
-    const payload = { sub: userId, email, role };
+    const payload: JwtPayload = {
+      sub: userId,
+      email,
+      role,
+      typ: 'access',
+      tokenVersion: user?.tokenVersion ?? 0,
+    };
     const authUser: AuthUserResponseDto = {
       id: userId,
       email,

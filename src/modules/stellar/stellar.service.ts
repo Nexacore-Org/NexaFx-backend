@@ -10,7 +10,8 @@ import {
   Operation,
   Transaction,
   TransactionBuilder,
-} from 'stellar-sdk';
+} from '@stellar/stellar-sdk';
+import Decimal from 'decimal.js';
 import * as crypto from 'crypto';
 
 import {
@@ -24,12 +25,15 @@ import {
   TransactionBuildError,
   TransactionSubmissionError,
   WalletGenerationError,
+  type StellarResultCodes,
 } from './stellar.errors';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/enums/audit-action.enum';
 
 const DEFAULT_TESTNET_HORIZON = 'https://horizon-testnet.stellar.org';
 const DEFAULT_TESTNET_FRIENDBOT = 'https://friendbot.stellar.org';
+const ESCROW_ACCOUNT_MINIMUM_BALANCE = '1';
+const STROOPS_PER_XLM = '10000000';
 
 interface StellarErrorShape {
   message: string;
@@ -38,10 +42,46 @@ interface StellarErrorShape {
     status?: number;
     data?: {
       extras?: {
-        result_codes?: string;
+        result_codes?: StellarResultCodes;
       };
     };
   };
+}
+
+interface IncomingPaymentSearch {
+  address: string;
+  amount: string;
+  currency: string;
+  issuer?: string;
+  memo: string;
+  createdAfter: Date;
+}
+
+interface IncomingPaymentRecord {
+  created_at: string;
+  from: string;
+  to: string;
+  amount: string;
+  transaction_hash: string;
+  asset_type: string;
+  asset_code?: string;
+  asset_issuer?: string;
+}
+
+function isIncomingPaymentRecord(
+  value: unknown,
+): value is IncomingPaymentRecord {
+  if (typeof value !== 'object' || value === null) return false;
+
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.created_at === 'string' &&
+    typeof record.from === 'string' &&
+    typeof record.to === 'string' &&
+    typeof record.amount === 'string' &&
+    typeof record.transaction_hash === 'string' &&
+    typeof record.asset_type === 'string'
+  );
 }
 
 function toStellarError(error: unknown): StellarErrorShape {
@@ -54,7 +94,9 @@ function toStellarError(error: unknown): StellarErrorShape {
 @Injectable()
 export class StellarService {
   private readonly server: Horizon.Server;
+  private readonly network: string;
   private readonly networkPassphrase: string;
+  private readonly assetIssuers: Map<string, string>;
   private readonly logger = new Logger(StellarService.name);
 
   constructor(
@@ -74,7 +116,9 @@ export class StellarService {
     }
 
     this.server = new Horizon.Server(horizonUrl);
+    this.network = network;
     this.networkPassphrase = Networks[network as keyof typeof Networks];
+    this.assetIssuers = this.loadAssetIssuers(network);
 
     if (!this.networkPassphrase) {
       throw new Error(`Unsupported Stellar network: ${network}`);
@@ -175,6 +219,35 @@ export class StellarService {
     return xlm?.balance ?? '0';
   }
 
+  /**
+   * Whether an account is activated (exists) on the Stellar network.
+   *
+   * Returns false ONLY when Horizon answers 404. Any other failure (timeout,
+   * 5xx, connectivity) throws, so callers can tell "definitely not activated"
+   * apart from "could not check". getWalletBalances and getAccountBalance
+   * cannot make that distinction: they turn a 404 into an empty result.
+   */
+  async accountExists(publicKey: string): Promise<boolean> {
+    try {
+      await this.server.loadAccount(publicKey);
+      return true;
+    } catch (err: unknown) {
+      const error = toStellarError(err);
+      const statusCode = error.response?.status ?? error.status;
+
+      if (statusCode === 404) {
+        return false;
+      }
+
+      this.logger.error(
+        `Failed to check whether Stellar account ${publicKey} exists: ${error.message}`,
+      );
+      throw new TransactionBuildError(
+        'Failed to check Stellar account existence',
+      );
+    }
+  }
+
   async getWalletBalances(publicKey: string): Promise<WalletBalanceResult[]> {
     try {
       const account = await this.server.loadAccount(publicKey);
@@ -244,6 +317,7 @@ export class StellarService {
     let fromSecret: string;
     let destPublicKey: string;
     let paymentAmount: string;
+    let paymentAsset: string | Asset | undefined;
     let paymentMemo: string | undefined = memo;
     let paymentUserId: string | undefined = userId;
 
@@ -251,6 +325,7 @@ export class StellarService {
       fromSecret = fromSecretOrParams.secretKey;
       destPublicKey = fromSecretOrParams.destination;
       paymentAmount = fromSecretOrParams.amount;
+      paymentAsset = fromSecretOrParams.asset;
       paymentMemo = fromSecretOrParams.memo;
       paymentUserId = fromSecretOrParams.userId;
     } else {
@@ -269,13 +344,14 @@ export class StellarService {
       }).addOperation(
         Operation.payment({
           destination: destPublicKey,
-          asset: Asset.native(),
+          asset: this.resolvePaymentAsset(paymentAsset),
           amount: paymentAmount,
         }),
       );
 
-      if (paymentMemo) {
-        builder.addMemo(Memo.text(paymentMemo));
+      const normalizedMemo = this.normalizeMemo(paymentMemo);
+      if (normalizedMemo) {
+        builder.addMemo(Memo.text(normalizedMemo));
       }
 
       const transaction = builder.setTimeout(180).build();
@@ -317,10 +393,181 @@ export class StellarService {
       }
 
       throw new TransactionSubmissionError(
-        error.response?.data?.extras?.result_codes ??
-          'Stellar payment submission failed',
+        error.response?.data?.extras?.result_codes,
+        'Stellar payment submission failed',
       );
     }
+  }
+
+  async createEscrowAccount(params: {
+    destination: string;
+    amount: string;
+    secretKey: string;
+    memo?: string;
+    userId?: string;
+  }): Promise<SendPaymentResult> {
+    const { destination, amount, secretKey, memo, userId } = params;
+    const keypair = Keypair.fromSecret(secretKey);
+    const baseFee =
+      this.configService.get<string>('STELLAR_BASE_FEE') || BASE_FEE;
+    const closureFees = new Decimal(baseFee).mul(2).div(STROOPS_PER_XLM);
+    const startingBalance = new Decimal(amount)
+      .plus(ESCROW_ACCOUNT_MINIMUM_BALANCE)
+      .plus(closureFees)
+      .toFixed(7);
+
+    try {
+      const account = await this.server.loadAccount(keypair.publicKey());
+      const builder = new TransactionBuilder(account, {
+        fee: baseFee,
+        networkPassphrase: this.networkPassphrase,
+      }).addOperation(
+        Operation.createAccount({
+          destination,
+          startingBalance,
+        }),
+      );
+
+      if (memo) {
+        builder.addMemo(Memo.text(memo));
+      }
+
+      const transaction = builder.setTimeout(180).build();
+      transaction.sign(keypair);
+      const result = await this.server.submitTransaction(transaction);
+
+      if (userId) {
+        await this.auditLogsService.logSystemEvent(
+          AuditAction.TRANSACTION_SUBMITTED,
+          userId,
+          {
+            transactionHash: result.hash,
+            ledger: result.ledger,
+            network: this.configService.get<string>('STELLAR_NETWORK'),
+          },
+        );
+      }
+
+      return { hash: result.hash, ledger: result.ledger };
+    } catch (err: unknown) {
+      const error = toStellarError(err);
+      this.logger.error(`Failed to create Stellar escrow account: ${error.message}`);
+      if (userId) {
+        await this.auditLogsService.logSystemEvent(
+          AuditAction.TRANSACTION_SUBMITTED + '_FAILED',
+          userId,
+          {
+            destination,
+            amount: startingBalance,
+            error: error.message,
+            resultCodes: error.response?.data?.extras?.result_codes,
+          },
+        );
+      }
+      throw new TransactionSubmissionError(
+        error.response?.data?.extras?.result_codes,
+        'Stellar escrow account creation failed',
+      );
+    }
+  }
+
+  async closeEscrowAccount(params: {
+    destination: string;
+    reserveDestination: string;
+    amount: string;
+    secretKey: string;
+    memo?: string;
+    userId?: string;
+  }): Promise<SendPaymentResult> {
+    const {
+      destination,
+      reserveDestination,
+      amount,
+      secretKey,
+      memo,
+      userId,
+    } = params;
+    const keypair = Keypair.fromSecret(secretKey);
+    const baseFee =
+      this.configService.get<string>('STELLAR_BASE_FEE') || BASE_FEE;
+
+    try {
+      const account = await this.server.loadAccount(keypair.publicKey());
+      const builder = new TransactionBuilder(account, {
+        fee: baseFee,
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(
+          Operation.payment({
+            destination,
+            asset: Asset.native(),
+            amount,
+          }),
+        )
+        .addOperation(Operation.accountMerge({ destination: reserveDestination }));
+
+      if (memo) {
+        builder.addMemo(Memo.text(memo));
+      }
+
+      const transaction = builder.setTimeout(180).build();
+      transaction.sign(keypair);
+      const result = await this.server.submitTransaction(transaction);
+
+      if (userId) {
+        await this.auditLogsService.logSystemEvent(
+          AuditAction.TRANSACTION_SUBMITTED,
+          userId,
+          {
+            transactionHash: result.hash,
+            ledger: result.ledger,
+            network: this.configService.get<string>('STELLAR_NETWORK'),
+          },
+        );
+      }
+
+      return { hash: result.hash, ledger: result.ledger };
+    } catch (err: unknown) {
+      const error = toStellarError(err);
+      this.logger.error(`Failed to close Stellar escrow account: ${error.message}`);
+      if (userId) {
+        await this.auditLogsService.logSystemEvent(
+          AuditAction.TRANSACTION_SUBMITTED + '_FAILED',
+          userId,
+          {
+            destination,
+            reserveDestination,
+            amount,
+            error: error.message,
+            resultCodes: error.response?.data?.extras?.result_codes,
+          },
+        );
+      }
+      throw new TransactionSubmissionError(
+        error.response?.data?.extras?.result_codes,
+        'Stellar escrow account closure failed',
+      );
+    }
+  }
+
+  private resolvePaymentAsset(asset?: string | Asset): Asset {
+    if (!asset) {
+      return Asset.native();
+    }
+    if (asset instanceof Asset) {
+      return asset;
+    }
+    if (asset.toUpperCase() === 'XLM') {
+      return Asset.native();
+    }
+
+    const separator = asset.indexOf(':');
+    if (separator <= 0 || separator === asset.length - 1) {
+      throw new Error(
+        'Issued Stellar assets must be specified as CODE:ISSUER',
+      );
+    }
+    return new Asset(asset.slice(0, separator), asset.slice(separator + 1));
   }
 
   listenForPayments(
@@ -347,7 +594,85 @@ export class StellarService {
     };
   }
 
+  async findIncomingPayment(
+    search: IncomingPaymentSearch,
+  ): Promise<{ hash: string } | null> {
+    const expectedAsset = this.getAssetWithDefaultIssuer(
+      search.currency.toUpperCase(),
+      search.issuer,
+    );
+    let page = await this.server
+      .payments()
+      .forAccount(search.address)
+      .order('desc')
+      .limit(200)
+      .call();
+
+    while (page.records.length > 0) {
+      for (const record of page.records) {
+        if (!isIncomingPaymentRecord(record)) continue;
+
+        const paymentCreatedAt = Date.parse(record.created_at);
+        if (
+          !Number.isFinite(paymentCreatedAt) ||
+          paymentCreatedAt < search.createdAfter.getTime()
+        ) {
+          continue;
+        }
+
+        if (
+          record.from === search.address ||
+          record.to !== search.address ||
+          !new Decimal(record.amount).equals(search.amount)
+        ) {
+          continue;
+        }
+
+        const assetMatches = expectedAsset.isNative()
+          ? record.asset_type === 'native'
+          : record.asset_type !== 'native' &&
+            record.asset_code === expectedAsset.getCode() &&
+            record.asset_issuer === expectedAsset.getIssuer();
+        if (!assetMatches) continue;
+
+        const transaction = await this.server
+          .transactions()
+          .transaction(record.transaction_hash)
+          .call();
+
+        if (
+          transaction.successful &&
+          transaction.memo_type === 'text' &&
+          transaction.memo === search.memo
+        ) {
+          return { hash: record.transaction_hash };
+        }
+      }
+
+      const oldestRecord = page.records[page.records.length - 1];
+      if (
+        page.records.length < 200 ||
+        (isIncomingPaymentRecord(oldestRecord) &&
+          Date.parse(oldestRecord.created_at) <
+            search.createdAfter.getTime())
+      ) {
+        return null;
+      }
+
+      page = await page.next();
+    }
+
+    return null;
+  }
+
   /* -------------------- TRANSACTION -------------------- */
+
+  private normalizeMemo(memo?: string): string | undefined {
+    if (!memo) return undefined;
+    const encoded = Buffer.from(memo, 'utf8');
+    if (encoded.length <= 28) return memo;
+    return encoded.slice(0, 28).toString('utf8').replace(/\uFFFD/g, '');
+  }
 
   async createTransaction(
     params: CreateTransactionParams,
@@ -366,8 +691,9 @@ export class StellarService {
         );
       }
 
-      if (params.memo) {
-        builder.addMemo(Memo.text(params.memo));
+      const normalizedMemo = this.normalizeMemo(params.memo);
+      if (normalizedMemo) {
+        builder.addMemo(Memo.text(normalizedMemo));
       }
 
       const transaction = builder.setTimeout(180).build();
@@ -483,8 +809,8 @@ export class StellarService {
       }
 
       throw new TransactionSubmissionError(
-        error.response?.data?.extras?.result_codes ??
-          'Transaction submission failed',
+        error.response?.data?.extras?.result_codes,
+        'Transaction submission failed',
       );
     }
   }
@@ -517,6 +843,9 @@ export class StellarService {
       return result;
     } catch (err: unknown) {
       const error = toStellarError(err);
+      const statusCode = error.response?.status ?? error.status;
+      const status: VerifyTransactionResult['status'] =
+        statusCode === 404 ? 'NOT_FOUND' : 'PENDING';
 
       if (userId) {
         await this.auditLogsService.logSystemEvent(
@@ -524,13 +853,13 @@ export class StellarService {
           userId,
           {
             transactionHash: txHash,
-            status: 'PENDING',
+            status,
             error: error.message,
           },
         );
       }
 
-      return { status: 'PENDING' };
+      return { status };
     }
   }
 
@@ -544,15 +873,120 @@ export class StellarService {
     return new Asset(code, issuer);
   }
 
-  getAssetWithDefaultIssuer(code: string): Asset {
-    if (code === 'XLM') {
+  getAssetWithDefaultIssuer(code: string, fallbackIssuer?: string): Asset {
+    const normalizedCode = code.trim().toUpperCase();
+    if (normalizedCode === 'XLM' || normalizedCode === 'NATIVE') {
       return Asset.native();
     }
 
-    return new Asset(
-      code,
-      'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335XPB7X3NCQXMK3SBEG3CIFE7G',
+    const configuredIssuer =
+      this.assetIssuers.get(
+        `${this.network.toUpperCase()}:${normalizedCode}`,
+      ) ?? fallbackIssuer;
+    if (!configuredIssuer) {
+      throw new Error(
+        `No Stellar issuer configured for ${normalizedCode} on ${this.network}`,
+      );
+    }
+
+    return new Asset(normalizedCode, configuredIssuer);
+  }
+
+  private loadAssetIssuers(network: string): Map<string, string> {
+    const issuers = new Map<string, string>();
+    const networkName = network.toUpperCase();
+
+    const addIssuer = (code: unknown, issuer: unknown, scope?: string) => {
+      if (typeof code !== 'string' || typeof issuer !== 'string') return;
+
+      const normalizedCode = code.trim().toUpperCase();
+      const normalizedIssuer = issuer.trim();
+      const normalizedScope = scope?.trim().toUpperCase();
+      if (
+        !normalizedCode ||
+        !normalizedIssuer ||
+        (normalizedScope && normalizedScope !== networkName)
+      ) {
+        return;
+      }
+
+      issuers.set(`${networkName}:${normalizedCode}`, normalizedIssuer);
+    };
+
+    const parse = (value: unknown, scope?: string): void => {
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed) return;
+
+        if (trimmed.startsWith('{')) {
+          try {
+            parse(JSON.parse(trimmed), scope);
+            return;
+          } catch {
+            return;
+          }
+        }
+
+        for (const entry of trimmed.split(/[,;]/)) {
+          const parts = entry
+            .trim()
+            .split(/[:=]/)
+            .map((part) => part.trim())
+            .filter(Boolean);
+          if (parts.length === 3 && !scope) {
+            addIssuer(parts[1], parts[2], parts[0]);
+          } else if (parts.length === 2) {
+            addIssuer(parts[0], parts[1], scope);
+          }
+        }
+        return;
+      }
+
+      if (!value || typeof value !== 'object') return;
+
+      for (const [key, raw] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        const upperKey = key.trim().toUpperCase();
+
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const nested = Object.entries(raw as Record<string, unknown>);
+          const networkIssuer = nested.find(
+            ([nestedKey]) => nestedKey.trim().toUpperCase() === networkName,
+          );
+
+          if (networkIssuer && typeof networkIssuer[1] === 'string') {
+            addIssuer(key, networkIssuer[1]);
+          } else if (upperKey === networkName) {
+            for (const [code, issuer] of nested) {
+              addIssuer(code, issuer, networkName);
+            }
+          } else {
+            parse(raw, upperKey);
+          }
+          continue;
+        }
+
+        if (typeof raw !== 'string' || upperKey === networkName) continue;
+
+        if (upperKey.includes('.')) {
+          const [prefix, ...rest] = upperKey.split('.');
+          addIssuer(rest.join('.'), raw, prefix);
+          continue;
+        }
+
+        addIssuer(key, raw, scope);
+      }
+    };
+
+    parse(this.configService.get<unknown>('STELLAR_ASSET_ISSUERS'));
+    parse(
+      this.configService.get<unknown>(
+        `STELLAR_ASSET_ISSUERS_${networkName}`,
+      ),
     );
+
+    return issuers;
   }
 
   async findBestPath(

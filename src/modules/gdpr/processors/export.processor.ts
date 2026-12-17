@@ -9,6 +9,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import * as archiver from 'archiver';
 import { ConfigService } from '@nestjs/config';
+import { instanceToPlain } from 'class-transformer';
 import { PassThrough } from 'stream';
 import Mailgun from 'mailgun.js';
 import * as FormData from 'form-data';
@@ -18,7 +19,7 @@ import { Wallet } from '../../../wallets/entities/wallet.entity';
 import { Transaction } from '../../../transactions/entities/transaction.entity';
 import { LedgerEntry } from '../../../ledger/entities/ledger-entry.entity';
 import { Notification } from '../../../notifications/entities/notification.entity';
-import { KycRecord } from '../../../kyc/entities/kyc.entity';
+import { KYCApplication } from '../../../kyc/entities/kyc-application.entity';
 import { AuditLog } from '../../../audit-logs/entities/audit-log.entity';
 import { Referral } from '../../../referrals/entities/referral.entity';
 import { RateAlert } from '../../../rate-alerts/entities/rate-alert.entity';
@@ -32,13 +33,20 @@ export class ExportProcessor extends WorkerHost {
     private readonly configService: ConfigService,
     @InjectRepository(User) private userRepository: Repository<User>,
     @InjectRepository(Wallet) private walletRepository: Repository<Wallet>,
-    @InjectRepository(Transaction) private transactionRepository: Repository<Transaction>,
-    @InjectRepository(LedgerEntry) private ledgerRepository: Repository<LedgerEntry>,
-    @InjectRepository(Notification) private notificationRepository: Repository<Notification>,
-    @InjectRepository(KycRecord) private kycRepository: Repository<KycRecord>,
-    @InjectRepository(AuditLog) private auditLogRepository: Repository<AuditLog>,
-    @InjectRepository(Referral) private referralRepository: Repository<Referral>,
-    @InjectRepository(RateAlert) private rateAlertRepository: Repository<RateAlert>,
+    @InjectRepository(Transaction)
+    private transactionRepository: Repository<Transaction>,
+    @InjectRepository(LedgerEntry)
+    private ledgerRepository: Repository<LedgerEntry>,
+    @InjectRepository(Notification)
+    private notificationRepository: Repository<Notification>,
+    @InjectRepository(KYCApplication)
+    private kycApplicationRepository: Repository<KYCApplication>,
+    @InjectRepository(AuditLog)
+    private auditLogRepository: Repository<AuditLog>,
+    @InjectRepository(Referral)
+    private referralRepository: Repository<Referral>,
+    @InjectRepository(RateAlert)
+    private rateAlertRepository: Repository<RateAlert>,
   ) {
     super();
     this.s3Client = new S3Client({
@@ -46,15 +54,16 @@ export class ExportProcessor extends WorkerHost {
     });
   }
 
-  async process(job: Job<{ userId: string, email: string }>): Promise<void> {
+  async process(job: Job<{ userId: string; email: string }>): Promise<void> {
     const { userId, email } = job.data;
     this.logger.log(`Processing GDPR export for user ${userId}`);
 
     try {
       const data = await this.collectData(userId);
       const zipStream = this.createZipStream(data);
-      
-      const bucket = this.configService.get<string>('AWS_S3_BUCKET') || 'nexafx-exports';
+
+      const bucket =
+        this.configService.get<string>('AWS_S3_BUCKET') || 'nexafx-exports';
       const key = `exports/nexafx-export-${userId}-${Date.now()}.zip`;
 
       // Upload to S3
@@ -69,10 +78,12 @@ export class ExportProcessor extends WorkerHost {
       });
 
       await upload.done();
-      
+
       // Generate signed URL (48 hours expiry)
       const command = new GetObjectCommand({ Bucket: bucket, Key: key });
-      const signedUrl = await getSignedUrl(this.s3Client, command, { expiresIn: 48 * 3600 });
+      const signedUrl = await getSignedUrl(this.s3Client, command, {
+        expiresIn: 48 * 3600,
+      });
 
       // Send email
       await this.sendEmail(email, signedUrl);
@@ -84,44 +95,59 @@ export class ExportProcessor extends WorkerHost {
   }
 
   private async collectData(userId: string) {
-    const [
-      user,
-      wallets,
-      transactions,
-    ] = await Promise.all([
+    const [user, wallets, transactions] = await Promise.all([
       this.userRepository.findOne({ where: { id: userId } }),
       this.walletRepository.find({ where: { userId } }),
       this.transactionRepository.find({ where: { userId } }),
     ]);
 
-    const transactionIds = transactions.map(t => t.id);
-    const ledgerEntries = transactionIds.length > 0
-      ? await this.ledgerRepository.find({ where: { transactionId: (await import('typeorm')).In(transactionIds) } })
-      : [];
+    const transactionIds = transactions.map((t) => t.id);
+    const ledgerEntries =
+      transactionIds.length > 0
+        ? await this.ledgerRepository.find({
+            where: {
+              transactionId: (await import('typeorm')).In(transactionIds),
+            },
+          })
+        : [];
 
-    const [
-      notifications,
-      kycRecords,
-      auditLogs,
-      referrals,
-      rateAlerts
-    ] = await Promise.all([
-      this.notificationRepository.find({ where: { userId } }),
-      this.kycRepository.find({ where: { userId } }),
-      this.auditLogRepository.find({ where: { userId } }),
-      this.referralRepository.find({ where: [{ referrerId: userId }, { refereeId: userId }] }),
-      this.rateAlertRepository.find({ where: { userId } }),
-    ]);
+    const [notifications, kycApplicationRows, auditLogs, referrals, rateAlerts] =
+      await Promise.all([
+        this.notificationRepository.find({ where: { userId } }),
+        this.kycApplicationRepository.find({ where: { userId } }),
+        // AuditLog has no userId column; the owner is actorId.
+        this.auditLogRepository.find({ where: { actorId: userId } }),
+        this.referralRepository.find({
+          where: [{ referrerId: userId }, { refereeId: userId }],
+        }),
+        this.rateAlertRepository.find({ where: { userId } }),
+      ]);
 
-    const { password, twoFactorSecret, walletSecretKeyEncrypted, ...safeProfile } = user as any;
+    // The application rows are exported, the storage keys inside them are not.
+    const kycApplications = kycApplicationRows.map((application) => ({
+      ...application,
+      documents: Object.fromEntries(
+        Object.entries(application.documents ?? {}).map(([type, document]) => [
+          type,
+          { mimeType: document?.mimeType ?? null },
+        ]),
+      ),
+    }));
+
+    const {
+      password,
+      twoFactorSecret,
+      walletSecretKeyEncrypted,
+      ...safeProfile
+    } = user as any;
 
     return {
       profile: [safeProfile],
-      wallets,
+      wallets: wallets.map((wallet) => instanceToPlain(wallet)),
       transactions,
       ledgerEntries,
       notifications,
-      kycRecords,
+      kycApplications,
       auditLogs,
       referrals,
       rateAlerts,
@@ -137,7 +163,9 @@ export class ExportProcessor extends WorkerHost {
     for (const [key, records] of Object.entries(data)) {
       const recordsArray = records as any[];
       if (recordsArray && recordsArray.length > 0) {
-        archive.append(JSON.stringify(recordsArray, null, 2), { name: `${key}.json` });
+        archive.append(JSON.stringify(recordsArray, null, 2), {
+          name: `${key}.json`,
+        });
         archive.append(this.convertToCSV(recordsArray), { name: `${key}.csv` });
       }
     }
@@ -148,19 +176,21 @@ export class ExportProcessor extends WorkerHost {
 
   private convertToCSV(data: any[]): string {
     if (!data || data.length === 0) return '';
-    const headers = Object.keys(data[0]).filter(key => {
+    const headers = Object.keys(data[0]).filter((key) => {
       const val = data[0][key];
       return val !== null && typeof val !== 'object';
     });
-    const rows = data.map(item =>
-      headers.map(header => {
-        const value = item[header];
-        if (value === null || value === undefined) return '';
-        const str = String(value);
-        return str.includes(',') || str.includes('"') || str.includes('\n')
-          ? `"${str.replace(/"/g, '""')}"`
-          : str;
-      }).join(',')
+    const rows = data.map((item) =>
+      headers
+        .map((header) => {
+          const value = item[header];
+          if (value === null || value === undefined) return '';
+          const str = String(value);
+          return str.includes(',') || str.includes('"') || str.includes('\n')
+            ? `"${str.replace(/"/g, '""')}"`
+            : str;
+        })
+        .join(','),
     );
     return [headers.join(','), ...rows].join('\n');
   }
@@ -168,7 +198,9 @@ export class ExportProcessor extends WorkerHost {
   private async sendEmail(to: string, link: string) {
     const apiKey = this.configService.get<string>('MAILGUN_API_KEY');
     const domain = this.configService.get<string>('MAILGUN_DOMAIN');
-    const fromEmail = this.configService.get<string>('MAILGUN_FROM_EMAIL') || 'no-reply@nexafx.com';
+    const fromEmail =
+      this.configService.get<string>('MAILGUN_FROM_EMAIL') ||
+      'no-reply@nexafx.com';
 
     if (!apiKey || !domain) {
       this.logger.warn('Mailgun config missing, cannot send export email');

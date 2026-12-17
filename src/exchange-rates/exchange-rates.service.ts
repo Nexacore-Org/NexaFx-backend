@@ -7,10 +7,14 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, MoreThan } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import { CurrenciesService } from '../currencies/currencies.service';
-import { ExchangeRatesProviderClient } from './providers/exchange-rates.provider';
+import {
+  ExchangeRatesProviderClient,
+  ExchangeRatesProviderError,
+} from './providers/exchange-rates.provider';
 import { ExchangeRateSnapshot } from './entities/exchange-rate-snapshot.entity';
 import Decimal from 'decimal.js';
 import { Subject, Observable } from 'rxjs';
@@ -29,6 +33,7 @@ export interface ExchangeRateResponseDto {
 @Injectable()
 export class ExchangeRatesService {
   private readonly logger = new Logger(ExchangeRatesService.name);
+  private readonly maxStaleAgeMs: number;
 
   private readonly rateUpdatesSubject = new Subject<{
     from: string;
@@ -47,10 +52,23 @@ export class ExchangeRatesService {
   constructor(
     private readonly currenciesService: CurrenciesService,
     private readonly providerClient: ExchangeRatesProviderClient,
+    private readonly configService: ConfigService,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
     @InjectRepository(ExchangeRateSnapshot)
     private readonly snapshotRepository: Repository<ExchangeRateSnapshot>,
-  ) {}
+  ) {
+    const maxStaleAgeSeconds = Number(
+      this.configService.get<string | number>(
+        'EXCHANGE_RATES_MAX_STALE_AGE_SECONDS',
+      ) ?? 300,
+    );
+    if (!Number.isFinite(maxStaleAgeSeconds) || maxStaleAgeSeconds < 0) {
+      throw new Error(
+        'EXCHANGE_RATES_MAX_STALE_AGE_SECONDS must be a non-negative number',
+      );
+    }
+    this.maxStaleAgeMs = maxStaleAgeSeconds * 1000;
+  }
 
   /**
    * Validate a currency pair (both currencies must be valid)
@@ -76,14 +94,29 @@ export class ExchangeRatesService {
     const cacheKey = `rate:${fromCode}:${toCode}`;
 
     // Look up cached rate
-    const cachedEntry = await this.cacheManager.get<any>(cacheKey);
+    let cachedEntry = await this.cacheManager.get<any>(cacheKey);
+    if (
+      cachedEntry &&
+      (!this.isPositiveFiniteRate(cachedEntry.rate) ||
+        !this.isPositiveFiniteRate(cachedEntry.inverseRate))
+    ) {
+      this.logger.warn(`Ignoring invalid cached exchange rate for ${cacheKey}`);
+      cachedEntry = null;
+    }
 
     if (cachedEntry) {
       const now = Date.now();
       const expiresAtMs = new Date(cachedEntry.expiresAt).getTime();
+      const cachedAtMs = new Date(cachedEntry.cachedAt).getTime();
+      const cachedAgeMs = now - cachedAtMs;
 
       // Check if cache is still valid (60 seconds)
-      if (now < expiresAtMs) {
+      if (
+        now < expiresAtMs &&
+        Number.isFinite(cachedAtMs) &&
+        cachedAgeMs >= 0 &&
+        cachedAgeMs <= this.maxStaleAgeMs
+      ) {
         return {
           from: cachedEntry.from,
           to: cachedEntry.to,
@@ -99,12 +132,22 @@ export class ExchangeRatesService {
     // Cache expired or not found - attempt external provider fetch
     try {
       const fetched = await this.providerClient.fetchRate(fromCode, toCode);
+      if (!this.isPositiveFiniteRate(fetched.rate)) {
+        throw new ExchangeRatesProviderError(
+          `Provider returned an invalid exchange rate for ${fromCode}->${toCode}`,
+        );
+      }
 
       const cachedAt = new Date().toISOString();
       const expiresAt = new Date(Date.now() + 60000).toISOString(); // 60 seconds TTL
 
       const rateDecimal = new Decimal(fetched.rate);
-      const inverseRateDecimal = rateDecimal.isZero() ? new Decimal(0) : new Decimal(1).div(rateDecimal);
+      const inverseRateDecimal = new Decimal(1).div(rateDecimal);
+      if (!inverseRateDecimal.isFinite() || !inverseRateDecimal.isPositive()) {
+        throw new ExchangeRatesProviderError(
+          `Provider returned an invalid exchange rate for ${fromCode}->${toCode}`,
+        );
+      }
 
       const response: ExchangeRateResponseDto = {
         from: fromCode,
@@ -151,6 +194,18 @@ export class ExchangeRatesService {
 
       // Attempt cached lookup for stale fallback
       if (cachedEntry) {
+        const cachedAtMs = new Date(cachedEntry.cachedAt).getTime();
+        const staleAgeMs = Date.now() - cachedAtMs;
+        if (
+          !Number.isFinite(cachedAtMs) ||
+          staleAgeMs < 0 ||
+          staleAgeMs > this.maxStaleAgeMs
+        ) {
+          throw new ServiceUnavailableException(
+            `Cached exchange rate for ${fromCode}->${toCode} is older than the maximum permitted age`,
+          );
+        }
+
         return {
           from: cachedEntry.from,
           to: cachedEntry.to,
@@ -168,6 +223,22 @@ export class ExchangeRatesService {
         `Exchange rate provider is currently unavailable for pair ${fromCode}->${toCode}`,
       );
     }
+  }
+
+  /**
+   * Fetch a rate that is safe to use for a financial operation.
+   */
+  async getFreshRate(
+    from: string,
+    to: string,
+  ): Promise<ExchangeRateResponseDto> {
+    const rate = await this.getRate(from, to);
+    if (rate.stale) {
+      throw new ServiceUnavailableException(
+        `A fresh exchange rate is required for ${from}->${to}`,
+      );
+    }
+    return rate;
   }
 
   /**
@@ -238,7 +309,15 @@ export class ExchangeRatesService {
     try {
       await this.currenciesService.validateCurrency(code);
     } catch (err: any) {
-      throw new BadRequestException(err.message || `Currency '${code}' is invalid`);
+      throw new BadRequestException(
+        err.message || `Currency '${code}' is invalid`,
+      );
     }
+  }
+
+  private isPositiveFiniteRate(value: unknown): value is number {
+    return (
+      typeof value === 'number' && Number.isFinite(value) && value > 0
+    );
   }
 }

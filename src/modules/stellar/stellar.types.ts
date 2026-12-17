@@ -1,4 +1,4 @@
-import { Transaction } from 'stellar-sdk';
+import { Transaction } from '@stellar/stellar-sdk';
 
 export interface StellarKeypairResult {
   publicKey: string;
@@ -16,7 +16,7 @@ export interface CreateTransactionParams {
 }
 
 export interface VerifyTransactionResult {
-  status: 'PENDING' | 'SUCCESS' | 'FAILED';
+  status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'NOT_FOUND';
   details?: unknown;
 }
 

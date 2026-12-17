@@ -1,14 +1,15 @@
-import {
+﻿import {
   Injectable,
   NestInterceptor,
   ExecutionContext,
   CallHandler,
   ConflictException,
   BadRequestException,
+  UnprocessableEntityException,
   HttpStatus,
 } from '@nestjs/common';
 import { Observable, from, of, throwError } from 'rxjs';
-import { catchError, switchMap, tap, map } from 'rxjs/operators';
+import { catchError, switchMap, concatMap, map } from 'rxjs/operators';
 import { IdempotencyService } from '../services/idempotency.service';
 
 import { MANDATORY_ENDPOINT_PATTERNS } from './idempotency-patterns';
@@ -30,7 +31,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const request = context.switchToHttp().getRequest();
     const response = context.switchToHttp().getResponse();
     const idempotencyKey = request.headers['idempotency-key'];
-    const userId = request.user?.id;
+    const userId = request.user?.userId ?? request.user?.id;
     const method = request.method;
     const url = request.url;
 
@@ -39,24 +40,19 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const isMandatory = this.isMandatoryEndpoint(request.route?.path || url);
 
     if (isMandatory && !idempotencyKey) {
-      return throwError(() => {
-        const error = new Error(
-          'Idempotency-Key header is required for this endpoint',
-        );
-        (error as any).status = HttpStatus.UNPROCESSABLE_ENTITY;
-        return error;
-      });
+      return throwError(
+        () =>
+          new UnprocessableEntityException(
+            'Idempotency-Key header is required for this endpoint',
+          ),
+      );
     }
 
     if (idempotencyKey) {
       const validation =
         this.idempotencyService.validateIdempotencyKey(idempotencyKey);
       if (!validation.valid) {
-        return throwError(() => {
-          const error = new Error(validation.error);
-          (error as any).status = HttpStatus.BAD_REQUEST;
-          return error;
-        });
+        return throwError(() => new BadRequestException(validation.error));
       }
     }
 
@@ -66,42 +62,50 @@ export class IdempotencyInterceptor implements NestInterceptor {
     }
 
     return from(
-      this.idempotencyService.checkIdempotency(
+      this.idempotencyService.beginIdempotency(
         idempotencyKey,
         userId,
         request.body,
         endpoint,
       ),
     ).pipe(
-      switchMap((cachedResponse) => {
-        if (cachedResponse) {
+      switchMap((result) => {
+        if (result.state === 'replay') {
           response.setHeader('Idempotency-Key', idempotencyKey);
-          if (cachedResponse.replayed) {
-            response.setHeader('X-Idempotency-Replayed', 'true');
-          }
-          return of(cachedResponse.body).pipe(
-            map((body) => {
-              response.status(cachedResponse.statusCode);
-              return body;
-            }),
-          );
+          response.setHeader('X-Idempotency-Replayed', 'true');
+          response.status(result.statusCode);
+          return of(result.body);
         }
 
         return next.handle().pipe(
-          tap((responseData) => {
-            this.idempotencyService.storeIdempotency(
-              idempotencyKey,
-              userId,
-              endpoint,
-              response.statusCode,
-              responseData,
-            );
-          }),
-          map((responseData) => {
-            response.setHeader('Idempotency-Key', idempotencyKey);
-            return responseData;
-          }),
-          catchError((error) => throwError(() => error)),
+          concatMap((responseData) =>
+            from(
+              this.idempotencyService.storeIdempotency(
+                idempotencyKey,
+                userId,
+                endpoint,
+                response.statusCode,
+                responseData,
+                request.body,
+              ),
+            ).pipe(
+              catchError((err) =>
+                throwError(() => err),
+              ),
+              map(() => {
+                response.setHeader('Idempotency-Key', idempotencyKey);
+                return responseData;
+              }),
+            ),
+          ),
+          catchError((error) =>
+            from(
+              this.idempotencyService.releaseIdempotency(idempotencyKey, userId),
+            ).pipe(
+              catchError(() => of(null)),
+              switchMap(() => throwError(() => error)),
+            ),
+          ),
         );
       }),
       catchError((error) => {
@@ -112,19 +116,21 @@ export class IdempotencyInterceptor implements NestInterceptor {
             return conflictError;
           });
         }
-        if (error['status'] === HttpStatus.UNPROCESSABLE_ENTITY) {
-          return throwError(() => {
-            const err: any = new Error(error.message);
-            err.status = HttpStatus.UNPROCESSABLE_ENTITY;
-            return err;
-          });
+        if (
+          error['code'] === 'IDEMPOTENCY_KEY_BODY_MISMATCH' ||
+          error?.getStatus?.() === HttpStatus.UNPROCESSABLE_ENTITY ||
+          error['status'] === HttpStatus.UNPROCESSABLE_ENTITY
+        ) {
+          return throwError(() => error);
         }
-        if (error['status'] === HttpStatus.BAD_REQUEST) {
-          return throwError(() => {
-            const err: any = new Error(error.message);
-            err.status = HttpStatus.BAD_REQUEST;
-            return err;
-          });
+        if (
+          error?.getStatus?.() === HttpStatus.CONFLICT ||
+          error['status'] === HttpStatus.CONFLICT
+        ) {
+          return throwError(() => error);
+        }
+        if (error?.getStatus?.() === HttpStatus.BAD_REQUEST || error['status'] === HttpStatus.BAD_REQUEST) {
+          return throwError(() => error);
         }
         return throwError(() => error);
       }),

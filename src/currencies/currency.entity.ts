@@ -11,8 +11,8 @@ export class Currency {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column({ type: 'varchar', length: 3, unique: true })
-  code: string; // e.g., NGN, USD, EUR
+  @Column({ type: 'varchar', length: 10, unique: true })
+  code: string; // e.g., NGN, USD, USDC
 
   @Column({ type: 'varchar', length: 100 })
   name: string; // e.g., "Nigerian Naira"
@@ -22,6 +22,9 @@ export class Currency {
 
   @Column({ type: 'int', default: 2 })
   decimals: number; // Number of decimal places
+
+  @Column({ type: 'varchar', length: 56, nullable: true })
+  issuer: string | null;
 
   @Column({ type: 'boolean', default: false })
   isBase: boolean; // True for NGN (base currency)

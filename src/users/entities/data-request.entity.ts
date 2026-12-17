@@ -1,4 +1,4 @@
-import {
+﻿import {
   Entity,
   PrimaryGeneratedColumn,
   Column,
@@ -6,6 +6,7 @@ import {
   CreateDateColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import type { User } from '../user.entity';
 
 export enum DataRequestType {
   EXPORT = 'EXPORT',
@@ -50,6 +51,9 @@ export class DataRequest {
   @Column({ type: 'timestamp with time zone', nullable: true })
   completedAt: Date | null;
 
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  hardDeletedAt: Date | null;
+
   @Column({ type: 'varchar', length: 500, nullable: true })
   downloadUrl: string | null;
 
@@ -61,4 +65,6 @@ export class DataRequest {
 
   @UpdateDateColumn({ type: 'timestamp with time zone' })
   updatedAt: Date;
+
+  user?: Pick<User, 'id' | 'email' | 'firstName' | 'lastName'>;
 }

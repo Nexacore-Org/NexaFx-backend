@@ -7,12 +7,20 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { WsException } from '@nestjs/websockets';
 import { Socket } from 'socket.io';
+import { UsersService } from '../users/users.service';
+import {
+  validateAuthenticatedUser,
+  type JwtPayload,
+} from '../auth/authenticated-user';
 
 @Injectable()
 export class WsJwtGuard implements CanActivate {
   private readonly logger = new Logger(WsJwtGuard.name);
 
-  constructor(private readonly jwtService: JwtService) {}
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly usersService: UsersService,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const client: Socket = context.switchToWs().getClient();
@@ -25,8 +33,20 @@ export class WsJwtGuard implements CanActivate {
     }
 
     try {
-      const payload = await this.jwtService.verifyAsync(token);
-      client.data.user = payload;
+      const payload = await this.jwtService.verifyAsync<JwtPayload>(token);
+
+      // Gateways have no @AllowPartialAuth() equivalent: reject the stage
+      // before resolving the user, as the shared validator now allows it for
+      // the HTTP allow-list.
+      if (payload.authStage === 'partial_auth') {
+        throw new WsException('Two-factor verification required');
+      }
+
+      client.data.user = await validateAuthenticatedUser(
+        this.usersService,
+        payload,
+      );
+
       return true;
     } catch (error: unknown) {
       const err = error instanceof Error ? error : new Error(String(error));

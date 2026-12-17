@@ -1,11 +1,11 @@
-import { Injectable, Logger, ConflictException } from '@nestjs/common';
+﻿import { ConflictException, Injectable, Logger } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createWriteStream } from 'fs';
 import * as archiver from 'archiver';
-import { format } from 'date-fns';
 import { Transaction } from '../../transactions/entities/transaction.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
 import { KycRecord } from '../../kyc/entities/kyc.entity';
@@ -19,6 +19,8 @@ import {
   DataRequestStatus,
 } from '../entities/data-request.entity';
 import { NotificationType } from '../../notifications/entities/notification.entity';
+import { NotificationsService } from '../../notifications/notifications.service';
+import { escapeCsvField, toCsvRow } from '../../common/utils/csv.util';
 
 interface ExportData {
   profile: any;
@@ -53,6 +55,7 @@ export class DataExportService {
     private readonly referralRepository: Repository<Referral>,
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
+    private readonly notificationsService: NotificationsService,
   ) {
     if (!fs.existsSync(this.EXPORT_DIR)) {
       fs.mkdirSync(this.EXPORT_DIR, { recursive: true });
@@ -63,6 +66,7 @@ export class DataExportService {
     const existingRequest = await this.dataRequestRepository.findOne({
       where: {
         userId,
+        type: DataRequestType.EXPORT,
         status: In([DataRequestStatus.PENDING, DataRequestStatus.PROCESSING]),
       },
     });
@@ -119,12 +123,12 @@ export class DataExportService {
       );
 
       const exportData = await this.collectUserData(userId);
-      const zipPath = await this.createZipArchive(userId, exportData);
+      await this.createZipArchive(requestId, userId, exportData);
 
       const expiresAt = new Date(
         Date.now() + this.EXPORT_EXPIRY_HOURS * 60 * 60 * 1000,
       );
-      const downloadUrl = `/api/data-exports/download/${requestId}`;
+      const downloadUrl = `/v1/users/me/data-export/${requestId}/download`;
 
       request.status = DataRequestStatus.COMPLETE;
       request.completedAt = new Date();
@@ -132,7 +136,13 @@ export class DataExportService {
       request.expiresAt = expiresAt;
       await this.dataRequestRepository.save(request);
 
-      await this.sendExportCompleteEmail(userId, downloadUrl, expiresAt);
+      await this.notificationsService.create(
+        userId,
+        NotificationType.SYSTEM,
+        'Your Data Export is Ready',
+        `Your data export is ready for download. The download link will expire on ${expiresAt.toISOString()}.`,
+        { requestId, downloadUrl, expiresAt: expiresAt.toISOString() },
+      );
 
       this.logger.log(
         `Data export completed for user ${userId}, request ${requestId}`,
@@ -148,16 +158,12 @@ export class DataExportService {
       );
 
       try {
-        const auditLogRepository = this.auditLogRepository;
-        await auditLogRepository.manager.query(
-          'INSERT INTO notifications (id, "userId", type, title, message, "createdAt", "updatedAt", status) VALUES (gen_random_uuid(), $1, $2, $3, $4, NOW(), NOW(), $5)',
-          [
-            userId,
-            'SYSTEM',
-            'Data Export Failed',
-            'Your data export request failed. Please try again later.',
-            'UNREAD',
-          ],
+        await this.notificationsService.create(
+          userId,
+          NotificationType.SYSTEM,
+          'Data Export Failed',
+          'Your data export request failed. Please try again later.',
+          { requestId },
         );
       } catch (notifyError) {
         this.logger.error('Failed to send failure notification:', notifyError);
@@ -207,22 +213,26 @@ export class DataExportService {
     };
   }
 
-  private async createZipArchive(
-    userId: string,
-    data: ExportData,
-  ): Promise<string> {
-    const timestamp = format(new Date(), 'yyyy-MM-dd_HH-mm-ss');
-    // Sanitise userId to only alphanumeric/hyphen chars to prevent path traversal
+  private getArchivePath(requestId: string, userId: string): string {
     const safeUserId = userId.replace(/[^a-zA-Z0-9-]/g, '');
-    const zipFileName = `nexafx-export_${safeUserId}_${timestamp}.zip`;
+    const safeRequestId = requestId.replace(/[^a-zA-Z0-9-]/g, '');
+    const zipFileName = `nexafx-export_${safeUserId}_${safeRequestId}.zip`;
     const zipFilePath = path.join(this.EXPORT_DIR, zipFileName);
-    // Guard: ensure the resolved path stays inside EXPORT_DIR
     if (
       !zipFilePath.startsWith(this.EXPORT_DIR + path.sep) &&
       zipFilePath !== this.EXPORT_DIR
     ) {
       throw new Error('Invalid export path detected');
     }
+    return zipFilePath;
+  }
+
+  private async createZipArchive(
+    requestId: string,
+    userId: string,
+    data: ExportData,
+  ): Promise<string> {
+    const zipFilePath = this.getArchivePath(requestId, userId);
 
     const output = createWriteStream(zipFilePath);
     const archive = archiver('zip', { zlib: { level: 9 } });
@@ -301,6 +311,7 @@ export class DataExportService {
       const manifest = {
         exportDate: new Date().toISOString(),
         userId,
+        requestId,
         version: '1.0',
         files: [
           'profile.json',
@@ -335,41 +346,10 @@ export class DataExportService {
     });
 
     const rows = data.map((item: any) =>
-      headers.map((header) => {
-        const value = item[header];
-        if (value === null || value === undefined) return '';
-        const stringValue = String(value);
-        return stringValue.includes(',') ||
-          stringValue.includes('"') ||
-          stringValue.includes('\n')
-          ? `"${stringValue.replace(/"/g, '""')}"`
-          : stringValue;
-      }),
+      toCsvRow(headers.map((header) => item[header])),
     );
 
-    return [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
-  }
-
-  private async sendExportCompleteEmail(
-    userId: string,
-    downloadUrl: string,
-    expiresAt: Date,
-  ): Promise<void> {
-    const manager = this.auditLogRepository.manager;
-    const notificationRepo = manager.getRepository(Notification);
-    await notificationRepo.save(
-      notificationRepo.create({
-        userId,
-        type: 'SYSTEM' as any,
-        title: 'Your Data Export is Ready',
-        message: `Your data export is ready for download. The download link will expire on ${expiresAt.toISOString()}.`,
-        status: 'UNREAD' as any,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      }),
-    );
-
-    this.logger.log(`Export completion notification sent to user ${userId}`);
+    return [headers.map(escapeCsvField).join(','), ...rows].join('\n');
   }
 
   async getDownloadUrl(
@@ -396,6 +376,51 @@ export class DataExportService {
       where: { userId },
       order: { requestedAt: 'DESC' },
     });
+  }
+
+  async getExportFilePath(
+    requestId: string,
+    userId: string,
+  ): Promise<string | null> {
+    const request = await this.dataRequestRepository.findOne({
+      where: { id: requestId, userId, type: DataRequestType.EXPORT },
+    });
+
+    if (!request || request.status !== DataRequestStatus.COMPLETE) {
+      return null;
+    }
+
+    if (request.expiresAt && new Date() > request.expiresAt) {
+      return null;
+    }
+
+    const zipPath = this.getArchivePath(requestId, userId);
+    return fs.existsSync(zipPath) ? zipPath : null;
+  }
+
+  @Cron(CronExpression.EVERY_HOUR)
+  cleanupExpiredExports(): { removed: number } {
+    let removed = 0;
+
+    if (!fs.existsSync(this.EXPORT_DIR)) {
+      return { removed };
+    }
+
+    const cutoff = Date.now() - this.EXPORT_EXPIRY_HOURS * 60 * 60 * 1000;
+    for (const entry of fs.readdirSync(this.EXPORT_DIR)) {
+      if (!entry.endsWith('.zip')) continue;
+      const filePath = path.join(this.EXPORT_DIR, entry);
+      try {
+        if (fs.statSync(filePath).mtimeMs < cutoff) {
+          fs.unlinkSync(filePath);
+          removed += 1;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return { removed };
   }
 
   async getRequestById(requestId: string): Promise<DataRequest | null> {

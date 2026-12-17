@@ -11,7 +11,7 @@ import {
   ScreeningStatus,
   ScreeningProvider,
 } from './entities/kyc-screening.entity';
-import { KycRecord } from '../kyc/entities/kyc.entity';
+import { User, UserKycTier } from '../users/user.entity';
 import { OpenSanctionsProvider } from './providers/open-sanctions.provider';
 import { OfacProvider } from './providers/ofac.provider';
 import { WatchlistMatch } from './interfaces/watchlist-provider.interface';
@@ -26,50 +26,64 @@ export class SanctionsService {
   constructor(
     @InjectRepository(KycScreening)
     private readonly screeningRepo: Repository<KycScreening>,
-    @InjectRepository(KycRecord)
-    private readonly kycRepo: Repository<KycRecord>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
     private readonly openSanctions: OpenSanctionsProvider,
     private readonly ofac: OfacProvider,
   ) {}
 
   async screenUser(userId: string): Promise<KycScreening> {
-    const kyc = await this.kycRepo.findOne({
-      where: { userId },
-      order: { createdAt: 'DESC' },
-    });
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (!user) {
+      throw new NotFoundException(`User ${userId} not found`);
+    }
 
-    const fullName = kyc?.fullName ?? userId;
-    const dateOfBirth = kyc?.dateOfBirth
-      ? kyc.dateOfBirth.toString().substring(0, 10)
-      : undefined;
-    const nationality = kyc?.nationality ?? undefined;
+    // Screen the person, never the identifier: a UUID matches no list and
+    // silently clears the user. Names live on the user, because the live KYC
+    // flow (kyc_applications) stores documents only.
+    const fullName = [user.firstName, user.lastName]
+      .filter((part): part is string => Boolean(part && part.trim()))
+      .join(' ')
+      .trim();
 
-    const query = { fullName, dateOfBirth, nationality };
+    if (!fullName) {
+      throw new ForbiddenException('Cannot screen a user with no name on file');
+    }
 
-    let matches: WatchlistMatch[] = [];
+    // Date of birth and nationality are not collected anywhere yet.
+    const query = { fullName };
+
+    const primary = await this.openSanctions.screen(query);
+    let matches: WatchlistMatch[] = primary.matches;
     let provider = ScreeningProvider.OPEN_SANCTIONS;
+    // An outage must never look like "no matches": that is how a sanctions
+    // control silently clears people.
+    let providerFailed = primary.failed;
 
-    matches = await this.openSanctions.screen(query);
-
-    if (matches.length === 0 && provider === ScreeningProvider.OPEN_SANCTIONS) {
-      const fallbackMatches = await this.ofac.screen(query);
-      if (fallbackMatches.length > 0 || matches.length === 0) {
-        matches = fallbackMatches;
+    if (matches.length === 0) {
+      const fallback = await this.ofac.screen(query);
+      if (fallback.matches.length > 0) {
+        // Only credit OFAC when it actually produced the decision.
+        matches = fallback.matches;
         provider = ScreeningProvider.OFAC;
+        providerFailed = false;
+      } else if (fallback.failed) {
+        providerFailed = true;
       }
     }
 
-    const topScore = matches.length > 0
-      ? Math.max(...matches.map((m) => m.score))
-      : 0;
+    const topScore =
+      matches.length > 0 ? Math.max(...matches.map((m) => m.score)) : 0;
 
-    const status = this.resolveStatus(topScore);
+    const status = providerFailed
+      ? ScreeningStatus.ERROR
+      : this.resolveStatus(topScore);
 
     const screening = this.screeningRepo.create({
       userId,
       fullName,
-      dateOfBirth: kyc?.dateOfBirth ?? null,
-      nationality: nationality ?? null,
+      dateOfBirth: null,
+      nationality: null,
       score: topScore,
       status,
       provider,
@@ -79,7 +93,7 @@ export class SanctionsService {
     await this.screeningRepo.save(screening);
 
     this.logger.log(
-      `Screened user ${userId}: score=${topScore} status=${status} provider=${provider}`,
+      `Screened user ${userId}: score=${topScore} status=${status} provider=${provider} failed=${providerFailed}`,
     );
 
     return screening;
@@ -146,17 +160,21 @@ export class SanctionsService {
   async rescreenAllUsers(): Promise<{ processed: number; failed: number }> {
     this.logger.log('Starting monthly re-screening of all users');
 
-    const kycs = await this.kycRepo
-      .createQueryBuilder('k')
-      .select(['k.userId'])
-      .distinctOn(['k.userId'])
-      .where('k.status = :status', { status: 'approved' })
+    // Drive the re-screen from users holding a verified tier; the legacy
+    // kyc_records query filtered on a lowercase 'approved' and matched nobody.
+    const users = await this.userRepo
+      .createQueryBuilder('user')
+      .select(['user.id'])
+      .where('user.kycTier IN (:...tiers)', {
+        tiers: [UserKycTier.STANDARD, UserKycTier.ENHANCED],
+      })
+      .orderBy('user.id', 'ASC')
       .getMany();
 
     let processed = 0;
     let failed = 0;
 
-    for (const { userId } of kycs) {
+    for (const { id: userId } of users) {
       try {
         await this.screenUser(userId);
         processed++;
@@ -168,7 +186,9 @@ export class SanctionsService {
       }
     }
 
-    this.logger.log(`Re-screening complete: ${processed} processed, ${failed} failed`);
+    this.logger.log(
+      `Re-screening complete: ${processed} processed, ${failed} failed`,
+    );
     return { processed, failed };
   }
 

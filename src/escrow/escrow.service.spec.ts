@@ -8,7 +8,11 @@ import { WalletsService } from '../wallets/wallets.service';
 import { StellarService } from '../blockchain/stellar/stellar.service';
 import { EncryptionService } from '../common/services/encryption.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import {
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+} from '@nestjs/common';
 
 describe('EscrowService', () => {
   let service: EscrowService;
@@ -86,6 +90,8 @@ describe('EscrowService', () => {
           useValue: {
             generateWallet: jest.fn(),
             sendPayment: jest.fn(),
+            createEscrowAccount: jest.fn(),
+            closeEscrowAccount: jest.fn(),
           },
         },
         {
@@ -135,11 +141,55 @@ describe('EscrowService', () => {
         title: 'Test escrow',
         description: 'Test escrow description',
         releaseCondition: 'Complete work',
-      } as any);
+      });
 
       expect(result).toEqual(mockEscrow);
       expect(stellarService.generateWallet).not.toHaveBeenCalled();
       expect(usersService.updateByUserId).not.toHaveBeenCalled();
+    });
+
+    it('rejects self-escrow', async () => {
+      usersService.findByEmail.mockResolvedValue({ id: 'sender-id' } as any);
+
+      await expect(
+        service.createEscrow('sender-id', {
+          recipientEmail: 'sender@example.com',
+          amount: 10,
+          currency: 'XLM',
+          title: 'Test escrow',
+          description: 'Test escrow description',
+          releaseCondition: 'Complete work',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(escrowRepository.save).not.toHaveBeenCalled();
+    });
+
+    it.each([0, -1])('rejects non-positive amount %s', async (amount) => {
+      await expect(
+        service.createEscrow('sender-id', {
+          recipientEmail: 'recipient@example.com',
+          amount,
+          currency: 'XLM',
+          title: 'Test escrow',
+          description: 'Test escrow description',
+          releaseCondition: 'Complete work',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(usersService.findByEmail).not.toHaveBeenCalled();
+    });
+
+    it('rejects currencies without an on-chain asset mapping', async () => {
+      await expect(
+        service.createEscrow('sender-id', {
+          recipientEmail: 'recipient@example.com',
+          amount: 10,
+          currency: 'USD',
+          title: 'Test escrow',
+          description: 'Test escrow description',
+          releaseCondition: 'Complete work',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(usersService.findByEmail).not.toHaveBeenCalled();
     });
   });
 
@@ -151,17 +201,25 @@ describe('EscrowService', () => {
       dataSource.transaction.mockImplementation(async (_options, fn?) => {
         const callback = typeof _options === 'function' ? _options : fn;
         return callback({
-          findOne: jest.fn().mockResolvedValue({ ...mockEscrow, status: EscrowStatus.PENDING }),
-          save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
+          findOne: jest
+            .fn()
+            .mockResolvedValue({ ...mockEscrow, status: EscrowStatus.PENDING }),
+          save: jest
+            .fn()
+            .mockImplementation((entity) => Promise.resolve(entity)),
         } as any);
       });
 
       usersService.findById.mockResolvedValue({ balances: { XLM: 20 } } as any);
-      walletsService.resolveWalletForTransaction.mockResolvedValue({ publicKey: 'user-pub', encryptedSecretKey: 'encrypted-key' } as any);
-      stellarService.generateWallet.mockResolvedValue(keypair as any);
+      walletsService.resolveWalletForTransaction.mockResolvedValue({
+        publicKey: 'user-pub',
+        encryptedSecretKey: 'encrypted-key',
+      } as any);
+      stellarService.generateWallet.mockResolvedValue(keypair);
       encryptionService.encrypt.mockReturnValue('encrypted-secret');
       encryptionService.decrypt.mockReturnValue('user-secret');
-      stellarService.sendPayment.mockResolvedValue(transactionResult);
+      stellarService.createEscrowAccount.mockResolvedValue(transactionResult);
+      usersService.updateByUserId.mockResolvedValue(undefined);
 
       const result = await service.fundEscrow('sender-id', 'escrow-id');
 
@@ -169,6 +227,18 @@ describe('EscrowService', () => {
       expect(result.stellarEscrowPublicKey).toBe('escrow-pub');
       expect(result.stellarEscrowSecretEncrypted).toBe('encrypted-secret');
       expect(result.fundedTxHash).toBe('tx-hash');
+      expect(stellarService.createEscrowAccount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          destination: 'escrow-pub',
+          amount: '10.00000000',
+        }),
+      );
+      expect(usersService.updateByUserId).toHaveBeenCalledWith(
+        'sender-id',
+        expect.objectContaining({
+          balances: { XLM: 10 },
+        }),
+      );
     });
 
     it('throws if escrow not found', async () => {
@@ -179,14 +249,27 @@ describe('EscrowService', () => {
         } as any);
       });
 
-      await expect(service.fundEscrow('sender-id', 'bad-id')).rejects.toThrow(NotFoundException);
+      await expect(service.fundEscrow('sender-id', 'bad-id')).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
   describe('disputeEscrow', () => {
     it('blocks auto-release when disputed', async () => {
-      escrowRepository.findOne.mockResolvedValue({ ...mockEscrow, status: EscrowStatus.FUNDED } as any);
-      escrowRepository.save.mockResolvedValue({ ...mockEscrow, status: EscrowStatus.DISPUTED } as any);
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.FUNDED,
+            fundedAt: new Date(Date.now() - 1000),
+          }),
+          save: jest
+            .fn()
+            .mockImplementation((entity) => Promise.resolve(entity)),
+        } as any);
+      });
 
       const result = await service.disputeEscrow('sender-id', 'escrow-id');
 
@@ -194,9 +277,56 @@ describe('EscrowService', () => {
     });
 
     it('throws if escrow not funded', async () => {
-      escrowRepository.findOne.mockResolvedValue({ ...mockEscrow, status: EscrowStatus.PENDING } as any);
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.PENDING,
+          }),
+        } as any);
+      });
 
-      await expect(service.disputeEscrow('sender-id', 'escrow-id')).rejects.toThrow(BadRequestException);
+      await expect(
+        service.disputeEscrow('sender-id', 'escrow-id'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects disputes after the dispute window closes', async () => {
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.FUNDED,
+            fundedAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+          }),
+        } as any);
+      });
+
+      await expect(
+        service.disputeEscrow('sender-id', 'escrow-id'),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('releaseEscrow', () => {
+    it('blocks sender release while the dispute window is open', async () => {
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.FUNDED,
+            fundedAt: new Date(),
+          }),
+        } as any);
+      });
+
+      await expect(
+        service.releaseEscrow('sender-id', 'escrow-id'),
+      ).rejects.toThrow(BadRequestException);
+      expect(stellarService.sendPayment).not.toHaveBeenCalled();
     });
   });
 
@@ -208,7 +338,7 @@ describe('EscrowService', () => {
         stellarEscrowPublicKey: 'escrow-pub',
         stellarEscrowSecretEncrypted: 'encrypted-escrow-secret',
         senderId: 'sender-id',
-      } as any);
+      });
 
       dataSource.transaction.mockImplementation(async (_options, fn?) => {
         const callback = typeof _options === 'function' ? _options : fn;
@@ -221,17 +351,29 @@ describe('EscrowService', () => {
             senderId: 'sender-id',
             recipientId: 'recipient-id',
           }),
-          save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
+          save: jest
+            .fn()
+            .mockImplementation((entity) => Promise.resolve(entity)),
         } as any);
       });
 
-      walletsService.resolveWalletForTransaction.mockResolvedValue({ publicKey: 'sender-pub', encryptedSecretKey: 'encrypted-key' } as any);
+      walletsService.resolveWalletForTransaction.mockResolvedValue({
+        publicKey: 'sender-pub',
+        encryptedSecretKey: 'encrypted-key',
+      } as any);
       encryptionService.decrypt.mockReturnValue('escrow-secret');
-      usersService.findById.mockResolvedValue({ id: 'sender-id', balances: { XLM: 0 } } as any);
+      usersService.findById.mockResolvedValue({
+        id: 'sender-id',
+        balances: { XLM: 0 },
+      } as any);
       usersService.updateByUserId.mockResolvedValue(undefined);
-      stellarService.sendPayment.mockResolvedValue({ hash: 'refund-tx' } as any);
+      stellarService.sendPayment.mockResolvedValue({
+        hash: 'refund-tx',
+      });
 
-      const result = await service.resolveEscrow('escrow-id', { outcome: 'refund' } as any);
+      const result = await service.resolveEscrow('escrow-id', {
+        outcome: 'refund',
+      } as any);
 
       expect(result.status).toBe(EscrowStatus.REFUNDED);
       expect(result.refundTxHash).toBe('refund-tx');
@@ -240,7 +382,10 @@ describe('EscrowService', () => {
 
   describe('getEscrowSecret', () => {
     it('never stores plaintext secret', async () => {
-      const escrow = { ...mockEscrow, stellarEscrowSecretEncrypted: 'encrypted' } as any;
+      const escrow = {
+        ...mockEscrow,
+        stellarEscrowSecretEncrypted: 'encrypted',
+      } as any;
       encryptionService.decrypt.mockReturnValue('secret');
 
       const secret = await (service as any).getEscrowSecret(escrow);

@@ -11,8 +11,16 @@ import { User } from '../users/user.entity';
 
 @Entity('refresh_tokens')
 @Index(['userId', 'revokedAt'])
+@Index(['familyId'])
 @Index(['tokenHash'], { unique: true })
 export class RefreshToken {
+  /**
+   * Canonical table name for this entity. Consumers (e.g. the GDPR
+   * hard-delete cron) must reference this instead of hard-coding the
+   * table name, so the query always targets the real table.
+   */
+  static readonly TABLE_NAME = 'refresh_tokens';
+
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
@@ -22,6 +30,9 @@ export class RefreshToken {
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'userId' })
   user: User;
+
+  @Column({ type: 'uuid' })
+  familyId: string;
 
   @Column({ type: 'varchar', length: 255, unique: true })
   tokenHash: string;

@@ -1,4 +1,11 @@
-import { Injectable, ForbiddenException, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  ForbiddenException,
+  BadRequestException,
+  NotFoundException,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import Stripe from 'stripe';
@@ -6,14 +13,18 @@ import { ConfigService } from '@nestjs/config';
 import { VirtualCard, CardStatus } from './entities/virtual-card.entity';
 import { User } from '../users/user.entity';
 import { KycRecord, KycStatus } from '../kyc/entities/kyc.entity';
-import { Transaction, TransactionType, TransactionStatus } from '../transactions/entities/transaction.entity';
+import {
+  Transaction,
+  TransactionType,
+  TransactionStatus,
+} from '../transactions/entities/transaction.entity';
 import { UsersService } from '../users/users.service';
 import { UpdateCardControlsDto } from './dto/update-card-controls.dto';
 
 @Injectable()
 export class CardsService {
   private readonly logger = new Logger(CardsService.name);
-  private stripe: Stripe;
+  private stripeClient: Stripe | null = null;
 
   constructor(
     @InjectRepository(VirtualCard)
@@ -27,9 +38,27 @@ export class CardsService {
     private configService: ConfigService,
     private usersService: UsersService,
   ) {
-    this.stripe = new Stripe(this.configService.get<string>('STRIPE_SECRET_KEY') || '', {
-      apiVersion: '2025-02-24.acacia',
-    });
+    const secret = this.configService.get<string>('STRIPE_SECRET_KEY');
+    if (secret) {
+      this.stripeClient = new Stripe(secret, {
+        apiVersion: '2025-02-24.acacia' as any,
+      });
+    }
+  }
+
+  /**
+   * The Stripe SDK throws when constructed without a key, so the client is
+   * built lazily. Keeping it out of the constructor lets the app boot on
+   * deployments that do not use virtual cards, and turns a missing
+   * STRIPE_SECRET_KEY into a clear 503 on the card routes instead.
+   */
+  private get stripe(): Stripe {
+    if (!this.stripeClient) {
+      throw new ServiceUnavailableException(
+        'Virtual cards are not configured: STRIPE_SECRET_KEY is not set',
+      );
+    }
+    return this.stripeClient;
   }
 
   private async checkUserKycApproved(userId: string): Promise<void> {
@@ -53,6 +82,22 @@ export class CardsService {
       throw new ForbiddenException('KYC must be approved to create a card');
     }
 
+    const dobSource = kycRecord.dateOfBirth;
+    const dob =
+      dobSource instanceof Date
+        ? {
+            day: dobSource.getDate(),
+            month: dobSource.getMonth() + 1,
+            year: dobSource.getFullYear(),
+          }
+        : (() => {
+            const [year, month, day] = String(dobSource)
+              .slice(0, 10)
+              .split('-')
+              .map(Number);
+            return { day, month, year };
+          })();
+
     const cardholder = await this.stripe.issuing.cardholders.create({
       type: 'individual',
       name: kycRecord.fullName,
@@ -61,13 +106,18 @@ export class CardsService {
       individual: {
         first_name: user.firstName || '',
         last_name: user.lastName || '',
-        dob: {
-          day: kycRecord.dateOfBirth.getDate(),
-          month: kycRecord.dateOfBirth.getMonth() + 1,
-          year: kycRecord.dateOfBirth.getFullYear(),
-        },
+        dob,
       },
       status: 'active',
+      billing: {
+        address: {
+          line1: '123 Main St',
+          city: 'San Francisco',
+          state: 'CA',
+          postal_code: '94105',
+          country: 'US',
+        },
+      },
     });
 
     user.stripeCardholderId = cardholder.id;
@@ -127,15 +177,18 @@ export class CardsService {
     return card;
   }
 
-  async revealCard(cardId: string, userId: string): Promise<{ ephemeralKey: string }> {
+  async revealCard(
+    cardId: string,
+    userId: string,
+  ): Promise<{ ephemeralKey: string }> {
     const card = await this.getCardById(cardId, userId);
 
     const ephemeralKey = await this.stripe.ephemeralKeys.create(
       { issuing_card: card.stripeCardId },
-      { apiVersion: '2025-02-24.acacia' },
+      { apiVersion: '2025-02-24.acacia' as any },
     );
 
-    return { ephemeralKey: ephemeralKey.secret };
+    return { ephemeralKey: ephemeralKey.secret || '' };
   }
 
   async freezeCard(cardId: string, userId: string): Promise<VirtualCard> {
@@ -212,22 +265,25 @@ export class CardsService {
     return this.virtualCardRepository.save(card);
   }
 
-  async getCardTransactions(cardId: string, userId: string): Promise<Transaction[]> {
+  async getCardTransactions(
+    cardId: string,
+    userId: string,
+  ): Promise<Transaction[]> {
     const card = await this.getCardById(cardId, userId);
-    return this.transactionRepository.find({
-      where: {
-        userId,
-        metadata: { cardId: card.id },
-      },
-      order: { createdAt: 'DESC' },
-    });
+    return this.transactionRepository
+      .createQueryBuilder('transaction')
+      .where('transaction.userId = :userId', { userId })
+      .andWhere('transaction.metadata @> :metadata', {
+        metadata: JSON.stringify({ cardId: card.id }),
+      })
+      .orderBy('transaction.createdAt', 'DESC')
+      .getMany();
   }
 
-  async handleStripeWebhook(
-    body: Buffer,
-    signature: string,
-  ): Promise<void> {
-    const webhookSecret = this.configService.get<string>('STRIPE_CARDS_WEBHOOK_SECRET');
+  async handleStripeWebhook(body: Buffer, signature: string): Promise<void> {
+    const webhookSecret = this.configService.get<string>(
+      'STRIPE_CARDS_WEBHOOK_SECRET',
+    );
     if (!webhookSecret) {
       throw new BadRequestException('Webhook secret not configured');
     }
@@ -245,12 +301,12 @@ export class CardsService {
 
     switch (event.type) {
       case 'issuing_authorization.request': {
-        const authorization = event.data.object as Stripe.Issuing.Authorization;
+        const authorization = event.data.object;
         await this.handleAuthorizationRequest(authorization);
         break;
       }
       case 'issuing_transaction.created': {
-        const transaction = event.data.object as Stripe.Issuing.Transaction;
+        const transaction = event.data.object;
         await this.handleTransactionCreated(transaction);
         break;
       }
@@ -262,15 +318,18 @@ export class CardsService {
   private async handleAuthorizationRequest(
     authorization: Stripe.Issuing.Authorization,
   ): Promise<void> {
+    const stripeCardId = typeof authorization.card === 'string' ? authorization.card : authorization.card.id;
     const card = await this.virtualCardRepository.findOne({
-      where: { stripeCardId: authorization.card.id },
+      where: { stripeCardId },
     });
     if (!card) {
       await this.stripe.issuing.authorizations.decline(authorization.id);
       return;
     }
 
-    const user = await this.userRepository.findOne({ where: { id: card.userId } });
+    const user = await this.userRepository.findOne({
+      where: { id: card.userId },
+    });
     if (!user) {
       await this.stripe.issuing.authorizations.decline(authorization.id);
       return;
@@ -290,8 +349,9 @@ export class CardsService {
   private async handleTransactionCreated(
     stripeTransaction: Stripe.Issuing.Transaction,
   ): Promise<void> {
+    const stripeCardId = typeof stripeTransaction.card === 'string' ? stripeTransaction.card : stripeTransaction.card.id;
     const card = await this.virtualCardRepository.findOne({
-      where: { stripeCardId: stripeTransaction.card.id },
+      where: { stripeCardId },
     });
     if (!card) {
       return;

@@ -65,6 +65,9 @@ export class RateAlert {
   @Column({ type: 'timestamp with time zone', nullable: true })
   triggeredAt: Date | null;
 
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  notifiedAt: Date | null;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
 }

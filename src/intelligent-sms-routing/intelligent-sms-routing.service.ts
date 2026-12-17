@@ -218,6 +218,14 @@ export class IntelligentSmsRoutingService {
   }
 
   /**
+   * Register a provider adapter by name. Used in tests to inject mock/stub
+   * adapters without relying on environment credentials.
+   */
+  registerProvider(name: string, adapter: SmsProvider | { send: (to: string, body: string) => Promise<void> }): void {
+    this.providers[name.toLowerCase()] = adapter as SmsProvider;
+  }
+
+  /**
    * Routes and sends SMS via the best active provider.
    */
   async sendSms(to: string, message: string): Promise<void> {

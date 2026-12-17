@@ -30,18 +30,20 @@ export class WebhookController {
     @Body()
     body: { url: string; events: string[]; preferredSchemaVersion?: string },
   ) {
-    return this.webhookService.createEndpoint(
+    const { secret: _s, previousSecret: _ps, ...rest } = await this.webhookService.createEndpoint(
       user.userId,
       body.url,
       body.events,
       body.preferredSchemaVersion,
     );
+    // Return the initial secret once at creation time so the caller can store it.
+    return { ...rest, secret: _s };
   }
 
   @Get()
   async list(@CurrentUser() user: CurrentUserPayload) {
     const endpoints = await this.webhookService.listEndpoints(user.userId);
-    return endpoints.map(({ secret, ...rest }) => rest);
+    return endpoints.map(({ secret, previousSecret, ...rest }) => rest);
   }
 
   @Get('schema-versions')
@@ -62,7 +64,7 @@ export class WebhookController {
     @Param('id') id: string,
     @Body() body: UpdateWebhookEndpointDto,
   ) {
-    const { secret, ...rest } = await this.webhookService.updateEndpoint(
+    const { secret, previousSecret, ...rest } = await this.webhookService.updateEndpoint(
       user.userId,
       id,
       body,

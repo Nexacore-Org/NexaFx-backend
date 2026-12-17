@@ -29,6 +29,9 @@ export class RateAlertResponseDto {
   @ApiProperty({ example: null, nullable: true })
   triggeredAt: Date | null;
 
+  @ApiProperty({ example: null, nullable: true })
+  notifiedAt: Date | null;
+
   @ApiProperty({ example: '2026-02-23T12:00:00.000Z' })
   createdAt: Date;
 }

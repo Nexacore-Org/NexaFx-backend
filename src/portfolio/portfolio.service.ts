@@ -32,11 +32,22 @@ export class PortfolioService {
    * Persists a snapshot row so historical trends can be queried later.
    */
   async computeAndSnapshot(userId: string): Promise<PortfolioValuation> {
-    const { items: wallets } = await this.walletsService.listWallets(
+    const pageSize = 50;
+    const firstPage = await this.walletsService.listWallets(
       userId,
       1,
-      50,
+      pageSize,
     );
+    const wallets = [...firstPage.items];
+    const totalPages = Math.ceil(firstPage.total / pageSize);
+    for (let page = 2; page <= totalPages; page++) {
+      const result = await this.walletsService.listWallets(
+        userId,
+        page,
+        pageSize,
+      );
+      wallets.push(...result.items);
+    }
 
     // Accumulate per-currency totals across all wallets
     const currencyTotals: Record<string, number> = {};
@@ -53,39 +64,47 @@ export class PortfolioService {
     const holdingsRaw: Array<{
       currency: string;
       amount: number;
-      usdValue: number;
+      usdValue: number | null;
+      priced: boolean;
     }> = [];
 
     for (const [currency, amount] of Object.entries(currencyTotals)) {
-      let usdValue = 0;
       try {
         const rateResult = await this.exchangeRatesService.getRate(
           currency,
           'USD',
         );
-        usdValue = amount * rateResult.rate;
+        const usdValue = amount * rateResult.rate;
+        totalValueUsd += usdValue;
+        holdingsRaw.push({ currency, amount, usdValue, priced: true });
       } catch {
-        // If rate unavailable, treat contribution as 0 but still record the holding
         this.logger.warn(
-          `Exchange rate unavailable for ${currency}->USD; holding recorded with 0 USD value`,
+          `Exchange rate unavailable for ${currency}->USD; holding value is unpriced`,
         );
+        holdingsRaw.push({ currency, amount, usdValue: null, priced: false });
       }
-      totalValueUsd += usdValue;
-      holdingsRaw.push({ currency, amount, usdValue });
     }
 
     // Compute percentage share per holding
     const holdings: HoldingSnapshot[] = holdingsRaw.map((h) => ({
       ...h,
       percent:
-        totalValueUsd > 0
+        h.priced && h.usdValue !== null && totalValueUsd > 0
           ? Number(((h.usdValue / totalValueUsd) * 100).toFixed(4))
-          : 0,
+          : null,
     }));
 
-    const snapshot = await this.snapshotRepo.save(
-      this.snapshotRepo.create({ userId, totalValueUsd, holdings }),
+    const snapshotDate = new Date().toISOString().slice(0, 10);
+    await this.snapshotRepo.upsert(
+      { userId, snapshotDate, totalValueUsd, holdings },
+      ['userId', 'snapshotDate'],
     );
+    const snapshot = await this.snapshotRepo.findOne({
+      where: { userId, snapshotDate },
+    });
+    if (!snapshot) {
+      throw new Error('Portfolio snapshot upsert did not return a saved row');
+    }
 
     return {
       totalValueUsd,

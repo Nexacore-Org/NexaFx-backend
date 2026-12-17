@@ -10,6 +10,7 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   ApiTags,
   ApiBearerAuth,
@@ -37,6 +38,7 @@ export class PortfolioController {
    * the underlying service to record daily snapshots automatically.
    */
   @Post('value')
+  @Throttle({ default: { limit: 5, ttl: 60 * 1000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Compute current portfolio value and save snapshot',

@@ -16,6 +16,7 @@ import { DataSource, EntityManager, IsNull, Repository } from 'typeorm';
 import Decimal from 'decimal.js';
 import { BalanceService } from '../../balances/balance.service';
 import { toDecimal } from '../../balances/decimal.util';
+import { isStellarPublicKey } from '../../common/decorators/is-stellar-public-key.decorator';
 import {
   Transaction,
   TransactionStatus,
@@ -662,7 +663,7 @@ export class TransactionsService {
       const paymentOperation = Operation.payment({
         destination: destinationAddress,
         asset: paymentAsset,
-        amount: amount.toString(),
+        amount: toDecimal(amount).toFixed(7),
       });
 
       await this.stellarService.createTransaction({
@@ -680,7 +681,7 @@ export class TransactionsService {
         sourcePublicKey: sourceAddress,
         destination: destinationAddress,
         asset: paymentAsset,
-        amount: amount.toString(),
+        amount: toDecimal(amount).toFixed(7),
         memo: stellarMemo,
         secretKey,
         userId,
@@ -876,7 +877,7 @@ export class TransactionsService {
     const paths = await this.stellarService.findBestPath(
       fromAsset,
       toAsset,
-      amount.toString(),
+      toDecimal(amount).toFixed(7),
       'strict-send',
     );
 
@@ -955,9 +956,9 @@ export class TransactionsService {
 
         const swapOperation = this.stellarService.buildPathPaymentOp({
           sendAsset: fromAsset,
-          sendAmount: amount.toString(),
+          sendAmount: toDecimal(amount).toFixed(7),
           destAsset: toAsset,
-          destAmount: destinationAmount.toString(),
+          destAmount: toDecimal(destinationAmount).toFixed(7),
           destination: destinationAddress,
           path: bestPath.path.map((p) =>
             this.stellarService.getAsset(p.asset_code, p.asset_issuer),
@@ -1137,6 +1138,17 @@ export class TransactionsService {
     amount: number,
     mode: 'strict-send' | 'strict-receive' = 'strict-send',
   ): Promise<any> {
+    if (!fromCurrency || !toCurrency) {
+      throw new BadRequestException('from and to are required');
+    }
+    fromCurrency = fromCurrency.toUpperCase().trim();
+    toCurrency = toCurrency.toUpperCase().trim();
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('amount must be a positive number');
+    }
+    if (mode !== 'strict-send' && mode !== 'strict-receive') {
+      throw new BadRequestException('mode must be strict-send or strict-receive');
+    }
     const pair = await this.currencyPairService.validatePair(
       fromCurrency,
       toCurrency,
@@ -1163,7 +1175,7 @@ export class TransactionsService {
     const paths = await this.stellarService.findBestPath(
       fromAsset,
       toAsset,
-      amount.toString(),
+      toDecimal(amount).toFixed(7),
       mode,
     );
 
@@ -1647,7 +1659,7 @@ export class TransactionsService {
     query?: TransactionQueryDto,
   ): Promise<{ transactions: any[]; total: number }> {
     const page = Math.max(1, query?.page ?? 1);
-    const limit = Math.min(100, Math.max(1, query?.limit ?? 20));
+    const limit = Math.max(1, query?.limit ?? 20);
 
     const queryBuilder = this.transactionRepository
       .createQueryBuilder('transaction')

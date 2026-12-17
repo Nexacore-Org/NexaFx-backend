@@ -10,10 +10,11 @@ import {
   MaxLength,
   ArrayMaxSize,
   Min,
+  Matches,
   Max,
-  IsInt,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
+import { IsStellarPublicKey } from '../../common/decorators/is-stellar-public-key.decorator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   TransactionStatus,
@@ -38,14 +39,16 @@ export class CreateDepositDto {
     description: 'Amount to deposit',
     minimum: 0.01,
   })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency: string;
 
   /** @deprecated Accepted for compatibility; never used as a payment source. */
@@ -65,7 +68,7 @@ export class CreateDepositDto {
   })
   @ApiPropertyOptional({
     description:
-      'Optional wallet to credit. When omitted, the user’s default wallet is used.',
+      'Optional custodial wallet to credit. Watch-only wallets are not accepted. When omitted, the user’s default custodial wallet is used.',
   })
   @IsOptional()
   @IsUUID()
@@ -113,14 +116,16 @@ export class CreateWithdrawalDto {
     description: 'Amount to withdraw',
     minimum: 0.01,
   })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency: string;
 
   @ApiPropertyOptional({
@@ -130,8 +135,8 @@ export class CreateWithdrawalDto {
       'Optional when beneficiaryId is provided - if both are given, beneficiaryId takes precedence. ' +
       'At least one of destinationAddress or beneficiaryId must be provided.',
   })
-  @IsString()
   @IsOptional()
+  @IsStellarPublicKey()
   destinationAddress?: string;
 
   @ApiPropertyOptional({
@@ -198,7 +203,9 @@ export class TransactionQueryDto {
     description: 'Filter by currency code',
   })
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   currency?: string;
 
   @ApiPropertyOptional({
@@ -230,8 +237,7 @@ export class TransactionQueryDto {
     default: 1,
   })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
+  @IsNumber()
   @Min(1)
   page?: number;
 
@@ -242,10 +248,8 @@ export class TransactionQueryDto {
     default: 20,
   })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
+  @IsNumber()
   @Min(1)
-  @Max(100)
   limit?: number;
 }
 
@@ -255,19 +259,23 @@ export class CreateSwapDto {
     description: 'Amount of source currency to swap',
     minimum: 0.01,
   })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 7 })
   @IsPositive()
   @Min(0.01)
   amount: number;
 
   @ApiProperty({ example: 'XLM', description: 'Source currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   fromCurrency: string;
 
   @ApiProperty({ example: 'USDC', description: 'Destination currency code' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Z0-9]{2,10}$/)
   toCurrency: string;
 
   @ApiProperty({

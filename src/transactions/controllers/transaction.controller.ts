@@ -82,6 +82,8 @@ export class TransactionsController {
     return this.transactionsService.createDeposit(
       req.user.userId,
       createDepositDto,
+      req.ip,
+      req.headers['user-agent'],
     );
   }
 
@@ -112,6 +114,8 @@ export class TransactionsController {
     return this.transactionsService.createWithdrawal(
       req.user.userId,
       createWithdrawalDto,
+      req.ip,
+      req.headers['user-agent'],
     );
   }
 

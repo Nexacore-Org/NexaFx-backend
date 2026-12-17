@@ -6,6 +6,7 @@ import {
   Request,
   Logger,
   HttpCode,
+  UseGuards,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -31,6 +32,7 @@ import {
   UserCompletionStats,
 } from '../services/transaction-confidence.service';
 import { CreateDepositDto } from '../dtos/transaction.dto';
+import { KycGuard } from '../../common/guards/kyc.guard';
 import {
   DepositResponseDto,
   TransactionResponseDto,
@@ -49,6 +51,7 @@ export class TransactionV2Controller {
   ) {}
 
   @Post()
+  @UseGuards(KycGuard)
   @ApiHeader({
     name: 'Idempotency-Key',
     required: true,
@@ -76,6 +79,8 @@ export class TransactionV2Controller {
     const transaction = await this.transactionsService.createDeposit(
       req.user.userId,
       createDepositDto,
+      req.ip,
+      req.headers['user-agent'],
     );
 
     try {

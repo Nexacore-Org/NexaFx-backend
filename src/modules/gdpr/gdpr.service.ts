@@ -177,59 +177,66 @@ export class GdprService {
     user.stripeCardholderId = null;
     user.referralCode = `erased-${user.id}`;
     user.twoFactorSecret = null;
+    user.pendingTwoFactorSecret = null;
+    // Custodial key policy: the encrypted secret is destroyed (column is NOT
+    // NULL, so it is blanked); the public key is an on-chain address and kept.
+    user.walletSecretKeyEncrypted = '';
     user.isActive = false;
     user.isDeleted = true;
     user.deletedAt = new Date();
-    await this.userRepository.save(user);
 
-    // Clear refresh tokens
-    await this.refreshTokenRepository.update(
-      { userId },
-      { revokedAt: new Date() },
-    );
+    // All DB writes run in one transaction: a failure part-way persists nothing.
+    await this.userRepository.manager.transaction(async (em) => {
+      await em.save(User, user);
 
-    // Drop the document keys, then the applications themselves.
-    if (kycApplications.length > 0) {
-      await this.kycApplicationRepository.update(
+      // Clear refresh tokens
+      await em.update(RefreshToken, { userId }, { revokedAt: new Date() });
+
+      // Consent history must not keep the user's IP / user agent.
+      await em.update(
+        GdprConsent,
         { userId },
-        { documents: {} },
+        { ipAddress: null, userAgent: null },
       );
-    }
-    await this.kycApplicationRepository.delete({ userId });
 
-    // Delete non-financial records
-    await this.notificationRepository.delete({ userId });
-    await this.rateAlertRepository.delete({ userId });
-    await this.webhookEndpointRepository.delete({ userId });
+      // Drop the document keys, then the applications themselves.
+      if (kycApplications.length > 0) {
+        await em.update(KYCApplication, { userId }, { documents: {} });
+      }
+      await em.delete(KYCApplication, { userId });
 
-    // Log erasure event
-    // Write the mapped columns: userId/entity/entityId are accessors rather
-    // than columns, so Repository.create dropped them and left resourceType and
-    // status (both NOT NULL) unset, failing the insert after the account had
-    // already been anonymised.
-    const auditLog = this.auditLogRepository.create({
-      actorId: userId,
-      action: 'gdpr.erasure',
-      resourceType: AuditEntityType.USER,
-      resourceId: userId,
-      status: AuditLogStatus.SUCCESS,
-      metadata: {
-        reason,
+      // Delete non-financial records
+      await em.delete(Notification, { userId });
+      await em.delete(RateAlert, { userId });
+      await em.delete(WebhookEndpoint, { userId });
+
+      // Log erasure event
+      // Write the mapped columns: userId/entity/entityId are accessors rather
+      // than columns, so Repository.create dropped them and left resourceType
+      // and status (both NOT NULL) unset.
+          actorId: userId,
+        action: 'gdpr.erasure',
+        resourceType: AuditEntityType.USER,
+        resourceId: userId,
+        status: AuditLogStatus.SUCCESS,
+        metadata: {
+          reason,
+          filesDeleted: keysToDelete.length - failedDeletions.length,
+          failedDeletions,
+        },
+        ipAddress: '0.0.0.0',
+        userAgent: 'Anonymised',
+      });
+      await em.save(AuditLog, auditLog);
+
+      // Create ErasureAuditLog (records the storage deletes done beforehand)
+      const erasureLog = this.erasureAuditLogRepository.create({
+        userId,
         filesDeleted: keysToDelete.length - failedDeletions.length,
         failedDeletions,
-      },
-      ipAddress: '0.0.0.0',
-      userAgent: 'Anonymised',
+      });
+      await em.save(ErasureAuditLog, erasureLog);
     });
-    await this.auditLogRepository.save(auditLog);
-
-    // Create ErasureAuditLog
-    const erasureLog = this.erasureAuditLogRepository.create({
-      userId,
-      filesDeleted: keysToDelete.length - failedDeletions.length,
-      failedDeletions,
-    });
-    await this.erasureAuditLogRepository.save(erasureLog);
 
     if (failedDeletions.length > 0) {
       this.logger.error(
@@ -247,12 +254,19 @@ export class GdprService {
     const user = await this.userRepository.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found');
 
+    // One job per user: return the pending one instead of queueing another.
+    const jobId = `export-${userId}`;
+    const existing = await this.exportQueue.getJob(jobId);
+    if (existing) {
+      const state = await existing.getState();
+      if (['active', 'waiting', 'delayed'].includes(state)) return jobId;
+      await existing.remove();
+    }
+
     const job = await this.exportQueue.add(
       'export',
       { userId, email: user.email },
-      {
-        jobId: `export-${userId}-${Date.now()}`,
-      },
+      { jobId },
     );
 
     return job.id!;
@@ -261,14 +275,7 @@ export class GdprService {
   async getExportStatus(
     userId: string,
   ): Promise<{ status: string; jobId: string | null }> {
-    const jobs = await this.exportQueue.getJobs([
-      'active',
-      'waiting',
-      'delayed',
-      'completed',
-      'failed',
-    ]);
-    const userJob = jobs.reverse().find((j) => j.data.userId === userId);
+    const userJob = await this.exportQueue.getJob(`export-${userId}`);
     if (!userJob) return { status: 'no_job_found', jobId: null };
 
     const state = await userJob.getState();

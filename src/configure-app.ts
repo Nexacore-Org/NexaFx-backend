@@ -29,6 +29,9 @@ export function configureApp(
 ): void {
   const configService = app.get(ConfigService);
 
+  // Only trust X-Forwarded-For from the configured number of proxy hops.
+  app.set('trust proxy', Number(configService.get('TRUST_PROXY_HOPS') ?? 0));
+
   app.use((req: Request, res: Response, next: NextFunction) => {
     const requestId = sanitizeRequestId(req.headers['x-request-id']);
     req.headers['x-request-id'] = requestId;

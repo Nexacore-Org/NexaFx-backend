@@ -51,16 +51,22 @@ export class TaxController {
   @Get('summary')
   @ApiOperation({ summary: 'Get annual tax summary' })
   @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'jurisdiction', required: false, enum: TaxExportJurisdiction })
   @ApiResponse({ status: 200, description: 'Summary retrieved successfully' })
   async getSummary(
     @CurrentUser() user: CurrentUserPayload,
     @Query('year') year?: string,
+    @Query('jurisdiction') jurisdiction?: TaxExportJurisdiction,
   ) {
     const parsedYear = year ? parseInt(year, 10) : new Date().getFullYear();
     if (isNaN(parsedYear)) {
       throw new BadRequestException('Invalid year format');
     }
-    return this.taxService.getSummary(user.userId, parsedYear);
+    return this.taxService.getSummary(
+      user.userId,
+      parsedYear,
+      jurisdiction || 'STANDARD',
+    );
   }
 
   @Get('events')

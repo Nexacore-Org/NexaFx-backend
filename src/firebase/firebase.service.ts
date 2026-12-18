@@ -100,16 +100,16 @@ export class FirebaseService {
     body: string,
     data?: Record<string, string>,
     structuredData?: Record<string, string>,
-  ): Promise<void> {
+  ): Promise<string[]> {
     if (!this.initialized) {
       this.logger.warn(
         'Firebase is not initialized. Skipping push notification delivery.',
       );
-      return;
+      return [];
     }
 
     if (!tokens || tokens.length === 0) {
-      return;
+      return [];
     }
 
     try {
@@ -131,19 +131,26 @@ export class FirebaseService {
       }
 
       const response = await getMessaging().sendEachForMulticast(message);
+      const invalidTokens: string[] = [];
 
       if (response.failureCount > 0) {
-        const failedTokens: string[] = [];
         response.responses.forEach((resp, idx) => {
           if (!resp.success) {
-            failedTokens.push(tokens[idx]);
+            const code = resp.error?.code || '';
+            const token = tokens[idx];
+            const masked = token ? `${token.slice(0, 6)}...${token.slice(-4)}` : 'unknown';
             this.logger.warn(
-              `Failed to send to token ${tokens[idx]}: ${resp.error?.message}`,
+              `Failed to send to token ${masked}: ${code || resp.error?.message || 'unknown error'}`,
             );
+            if (
+              code === 'messaging/registration-token-not-registered' ||
+              code === 'messaging/invalid-registration-token'
+            ) {
+              invalidTokens.push(token);
+            }
           }
         });
 
-        // In the future, we can clean up these failed tokens from the user's fcmTokens array
         this.logger.log(
           `FCM send complete: ${response.successCount} successful, ${response.failureCount} failed.`,
         );
@@ -152,6 +159,7 @@ export class FirebaseService {
           `FCM send successful to ${response.successCount} tokens.`,
         );
       }
+      return invalidTokens;
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
@@ -160,6 +168,7 @@ export class FirebaseService {
         error,
       );
       // We don't rethrow to avoid blocking main flows since notifications are secondary
+      return [];
     }
   }
 }

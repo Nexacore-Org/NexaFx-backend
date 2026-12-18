@@ -6,7 +6,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, LessThanOrEqual, Not, IsNull } from 'typeorm';
+import { Repository, DataSource, LessThanOrEqual, Not, IsNull, LessThan } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { SavingsVault } from './entities/savings-vault.entity';
 import { VaultTransaction } from './entities/vault-transaction.entity';
@@ -70,30 +70,36 @@ export class VaultsService {
       );
     }
 
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
-    const currentUserBalance = parseFloat(
-      user.balances?.[vault.currency]?.toString() ?? '0',
-    );
-    if (currentUserBalance < amount) {
-      throw new BadRequestException(
-        `Insufficient balance in main wallet. Available: ${currentUserBalance} ${vault.currency}`,
-      );
-    }
-
     return this.dataSource.transaction(async (manager) => {
       const vaultRepo = manager.getRepository(SavingsVault);
       const txRepo = manager.getRepository(VaultTransaction);
+      const userRepo = manager.getRepository(User);
 
+      // Lock the vault row first, then lock the user row inside the same
+      // transaction so both reads are consistent with the writes that follow.
       const lockedVault = await vaultRepo.findOne({
         where: { id: vaultId },
         lock: { mode: 'pessimistic_write' },
       });
       if (!lockedVault) {
         throw new NotFoundException('Vault not found');
+      }
+
+      const lockedUser = await userRepo.findOne({
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('User not found');
+      }
+
+      const currentUserBalance = parseFloat(
+        lockedUser.balances?.[lockedVault.currency]?.toString() ?? '0',
+      );
+      if (currentUserBalance < amount) {
+        throw new BadRequestException(
+          `Insufficient balance in main wallet. Available: ${currentUserBalance} ${lockedVault.currency}`,
+        );
       }
 
       const balanceBefore = parseFloat(lockedVault.currentBalance);
@@ -112,11 +118,11 @@ export class VaultsService {
       });
       await txRepo.save(tx);
 
-      const newBalances = { ...user.balances };
+      // Build the updated balances from the freshly-locked user row so a
+      // concurrent credit to another currency is not lost.
+      const newBalances = { ...lockedUser.balances };
       newBalances[lockedVault.currency] = currentUserBalance - amount;
-      await manager.getRepository(User).update(userId, {
-        balances: newBalances,
-      });
+      await userRepo.update(userId, { balances: newBalances });
 
       const transactions = await txRepo.find({
         where: { vaultId: lockedVault.id },
@@ -137,17 +143,13 @@ export class VaultsService {
       throw new BadRequestException('Vault has already been withdrawn');
     }
 
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
     const now = new Date();
     const isEarly = now < vault.unlockAt;
 
     return this.dataSource.transaction(async (manager) => {
       const vaultRepo = manager.getRepository(SavingsVault);
       const txRepo = manager.getRepository(VaultTransaction);
+      const userRepo = manager.getRepository(User);
 
       const lockedVault = await vaultRepo.findOne({
         where: { id: vaultId },
@@ -162,6 +164,16 @@ export class VaultsService {
         lockedVault.status === VaultStatus.BROKEN
       ) {
         throw new BadRequestException('Vault has already been withdrawn');
+      }
+
+      // Lock the user row inside the transaction so the balance read is
+      // consistent with the write that follows (fixes the stale-read race).
+      const lockedUser = await userRepo.findOne({
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('User not found');
       }
 
       const currentBalance = parseFloat(lockedVault.currentBalance);
@@ -223,14 +235,14 @@ export class VaultsService {
       lockedVault.closedAt = now;
       await vaultRepo.save(lockedVault);
 
-      const newBalances = { ...user.balances };
+      // Use the freshly-locked user balance so concurrent updates to other
+      // currencies are not overwritten.
+      const newBalances = { ...lockedUser.balances };
       const existingBalance = parseFloat(
         newBalances[lockedVault.currency]?.toString() ?? '0',
       );
       newBalances[lockedVault.currency] = existingBalance + totalAmount;
-      await manager.getRepository(User).update(userId, {
-        balances: newBalances,
-      });
+      await userRepo.update(userId, { balances: newBalances });
 
       const existingTxs = await txRepo.find({
         where: { vaultId: lockedVault.id },
@@ -297,8 +309,18 @@ export class VaultsService {
   async accrueInterest(): Promise<void> {
     this.logger.log('[Cron] Starting daily interest accrual');
 
+    // Only fetch vaults that have NOT been accrued today (UTC) — idempotency guard
+    const todayUtc = new Date();
+    todayUtc.setUTCHours(0, 0, 0, 0);
+
     const activeVaults = await this.vaultRepository.find({
-      where: { status: VaultStatus.ACTIVE },
+      where: [
+        { status: VaultStatus.ACTIVE, lastInterestAccruedAt: IsNull() },
+        {
+          status: VaultStatus.ACTIVE,
+          lastInterestAccruedAt: LessThan(todayUtc),
+        },
+      ],
     });
 
     let accruedCount = 0;
@@ -313,21 +335,53 @@ export class VaultsService {
 
         if (roundedInterest <= 0) continue;
 
-        vault.accruedInterest = (
-          parseFloat(vault.accruedInterest) + roundedInterest
-        ).toString();
-        vault.lastInterestAccruedAt = new Date();
-        await this.vaultRepository.save(vault);
+        await this.dataSource.transaction(async (manager) => {
+          const vaultRepo = manager.getRepository(SavingsVault);
+          const txRepo = manager.getRepository(VaultTransaction);
 
-        const tx = this.txRepository.create({
-          vaultId: vault.id,
-          type: VaultTransactionType.INTEREST,
-          amount: roundedInterest.toString(),
-          balanceBefore: parseFloat(vault.currentBalance).toString(),
-          balanceAfter: parseFloat(vault.currentBalance).toString(),
-          note: `Daily interest at ${(parseFloat(vault.annualInterestRate) * 100).toFixed(2)}% APR`,
+          // Pessimistic lock prevents double-accrual from concurrent cron instances
+          const lockedVault = await vaultRepo.findOne({
+            where: { id: vault.id, status: VaultStatus.ACTIVE },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!lockedVault) return;
+
+          // Re-check inside the lock: skip if already accrued today
+          const lockedTodayUtc = new Date();
+          lockedTodayUtc.setUTCHours(0, 0, 0, 0);
+          if (
+            lockedVault.lastInterestAccruedAt &&
+            lockedVault.lastInterestAccruedAt >= lockedTodayUtc
+          ) {
+            return;
+          }
+
+          const lockedBalance = parseFloat(lockedVault.currentBalance);
+          if (lockedBalance <= 0) return;
+
+          const lockedAnnualRate = parseFloat(lockedVault.annualInterestRate);
+          const lockedDailyInterest = (lockedAnnualRate / 365) * lockedBalance;
+          const lockedRoundedInterest = parseFloat(
+            lockedDailyInterest.toFixed(8),
+          );
+          if (lockedRoundedInterest <= 0) return;
+
+          lockedVault.accruedInterest = (
+            parseFloat(lockedVault.accruedInterest) + lockedRoundedInterest
+          ).toFixed(8);
+          lockedVault.lastInterestAccruedAt = new Date();
+          await vaultRepo.save(lockedVault);
+
+          const tx = txRepo.create({
+            vaultId: lockedVault.id,
+            type: VaultTransactionType.INTEREST,
+            amount: lockedRoundedInterest.toString(),
+            balanceBefore: lockedBalance.toString(),
+            balanceAfter: lockedBalance.toString(),
+            note: `Daily interest at ${(lockedAnnualRate * 100).toFixed(2)}% APR`,
+          });
+          await txRepo.save(tx);
         });
-        await this.txRepository.save(tx);
 
         accruedCount++;
       } catch (error) {
@@ -356,43 +410,62 @@ export class VaultsService {
     let maturedCount = 0;
     for (const vault of maturingVaults) {
       try {
-        const accruedInterest = parseFloat(vault.accruedInterest);
+        await this.dataSource.transaction(async (manager) => {
+          const vaultRepo = manager.getRepository(SavingsVault);
+          const txRepo = manager.getRepository(VaultTransaction);
 
-        vault.currentBalance = (
-          parseFloat(vault.currentBalance) + accruedInterest
-        ).toString();
-        vault.accruedInterest = '0';
-        vault.status = VaultStatus.MATURED;
-        vault.maturedAt = now;
-        await this.vaultRepository.save(vault);
-
-        if (accruedInterest > 0) {
-          const tx = this.txRepository.create({
-            vaultId: vault.id,
-            type: VaultTransactionType.INTEREST,
-            amount: accruedInterest.toString(),
-            balanceBefore: (
-              parseFloat(vault.currentBalance) - accruedInterest
-            ).toString(),
-            balanceAfter: vault.currentBalance,
-            note: 'Interest credited at maturity',
+          // Pessimistic lock prevents race with concurrent withdrawals
+          const lockedVault = await vaultRepo.findOne({
+            where: { id: vault.id, status: VaultStatus.ACTIVE },
+            lock: { mode: 'pessimistic_write' },
           });
-          await this.txRepository.save(tx);
-        }
 
-        await this.notificationsService.create({
-          userId: vault.userId,
-          type: NotificationType.VAULT_MATURITY,
-          title: 'Vault Matured',
-          message: `Your savings vault "${vault.name}" has matured! Balance including interest: ${vault.currentBalance} ${vault.currency}. Withdraw your funds now.`,
-          relatedId: vault.id,
-          metadata: {
-            vaultId: vault.id,
-            vaultName: vault.name,
-            finalBalance: vault.currentBalance,
-            currency: vault.currency,
-            type: 'VAULT_MATURED',
-          },
+          // Already matured/closed/withdrawn by a concurrent operation
+          if (!lockedVault) return;
+
+          const maturityNow = new Date();
+
+          // Re-check maturity under the lock
+          if (lockedVault.unlockAt > maturityNow) return;
+
+          const accruedInterest = parseFloat(lockedVault.accruedInterest);
+          const balanceBefore = parseFloat(lockedVault.currentBalance);
+
+          lockedVault.currentBalance = (
+            balanceBefore + accruedInterest
+          ).toFixed(8);
+          lockedVault.accruedInterest = '0';
+          lockedVault.status = VaultStatus.MATURED;
+          lockedVault.maturedAt = maturityNow;
+          await vaultRepo.save(lockedVault);
+
+          if (accruedInterest > 0) {
+            const tx = txRepo.create({
+              vaultId: lockedVault.id,
+              type: VaultTransactionType.INTEREST,
+              amount: accruedInterest.toString(),
+              balanceBefore: balanceBefore.toString(),
+              balanceAfter: lockedVault.currentBalance,
+              note: 'Interest credited at maturity',
+            });
+            await txRepo.save(tx);
+          }
+
+          // Notification is outside the DB lock window but within the same try block
+          await this.notificationsService.create({
+            userId: lockedVault.userId,
+            type: NotificationType.VAULT_MATURITY,
+            title: 'Vault Matured',
+            message: `Your savings vault "${lockedVault.name}" has matured! Balance including interest: ${lockedVault.currentBalance} ${lockedVault.currency}. Withdraw your funds now.`,
+            relatedId: lockedVault.id,
+            metadata: {
+              vaultId: lockedVault.id,
+              vaultName: lockedVault.name,
+              finalBalance: lockedVault.currentBalance,
+              currency: lockedVault.currency,
+              type: 'VAULT_MATURED',
+            },
+          });
         });
 
         maturedCount++;
@@ -414,6 +487,10 @@ export class VaultsService {
     const now = new Date();
     const dayOfWeek = now.getUTCDay();
     const dayOfMonth = now.getUTCDate();
+
+    // Compute the current period start for idempotency comparison
+    const periodStart = new Date(now);
+    periodStart.setUTCHours(0, 0, 0, 0); // daily period starts at UTC midnight
 
     const autoDepositVaults = await this.vaultRepository.find({
       where: {
@@ -438,6 +515,8 @@ export class VaultsService {
         if (!vault.autoDepositAmount) continue;
         const amount = parseFloat(vault.autoDepositAmount);
 
+        // Pre-check: load the user outside the transaction as a quick reject to
+        // avoid taking locks for obviously-insufficient balances.
         const user = await this.usersService.findById(vault.userId);
         if (!user) continue;
 
@@ -467,6 +546,7 @@ export class VaultsService {
         await this.dataSource.transaction(async (manager) => {
           const vaultRepo = manager.getRepository(SavingsVault);
           const txRepo = manager.getRepository(VaultTransaction);
+          const userRepo = manager.getRepository(User);
 
           const lockedVault = await vaultRepo.findOne({
             where: { id: vault.id },
@@ -474,9 +554,18 @@ export class VaultsService {
           });
           if (!lockedVault) return;
 
+          // Idempotency: skip if this period has already been processed
+          if (
+            lockedVault.lastAutoDepositAt &&
+            lockedVault.lastAutoDepositAt >= periodStart
+          ) {
+            return;
+          }
+
           const balBefore = parseFloat(lockedVault.currentBalance);
           const balAfter = balBefore + amount;
-          lockedVault.currentBalance = balAfter.toString();
+          lockedVault.currentBalance = balAfter.toFixed(8);
+          lockedVault.lastAutoDepositAt = new Date();
           await vaultRepo.save(lockedVault);
 
           const tx = txRepo.create({
@@ -489,11 +578,9 @@ export class VaultsService {
           });
           await txRepo.save(tx);
 
-          const newBalances = { ...user.balances };
-          newBalances[lockedVault.currency] = currentBalance - amount;
-          await manager.getRepository(User).update(lockedVault.userId, {
-            balances: newBalances,
-          });
+          const newBalances = { ...lockedUser.balances };
+          newBalances[lockedVault.currency] = freshBalance - amount;
+          await userRepo.update(lockedVault.userId, { balances: newBalances });
         });
 
         processedCount++;

@@ -1,7 +1,8 @@
-import { Controller, Get, Request } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Query, Request } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiOperation,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -30,6 +31,8 @@ export class ReferralsController {
 
   @Get()
   @ApiOperation({ summary: 'List users referred by the authenticated user' })
+  @ApiQuery({ name: 'page', required: false, type: Number })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiResponse({
     status: 200,
     description: 'Referrals fetched successfully',
@@ -37,7 +40,24 @@ export class ReferralsController {
   })
   async getMyReferrals(
     @Request() req: { user: { userId: string } },
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
   ): Promise<ReferralItemDto[]> {
-    return this.referralsService.getUserReferrals(req.user.userId);
+    const parsedPage = page ? parseInt(page, 10) : 1;
+    const parsedLimit = limit ? parseInt(limit, 10) : 20;
+    if (Number.isNaN(parsedPage) || parsedPage < 1) {
+      throw new BadRequestException('Invalid page parameter');
+    }
+    if (Number.isNaN(parsedLimit) || parsedLimit < 1) {
+      throw new BadRequestException('Invalid limit parameter');
+    }
+    if (parsedLimit > 100) {
+      throw new BadRequestException('limit must not exceed 100');
+    }
+    return this.referralsService.getUserReferrals(
+      req.user.userId,
+      parsedPage,
+      parsedLimit,
+    );
   }
 }

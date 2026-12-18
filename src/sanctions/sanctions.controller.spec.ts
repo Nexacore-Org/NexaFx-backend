@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { SanctionsController } from './sanctions.controller';
 import { SanctionsService } from './sanctions.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { ScreeningStatus } from './entities/kyc-screening.entity';
 
 describe('SanctionsController', () => {
   let controller: SanctionsController;

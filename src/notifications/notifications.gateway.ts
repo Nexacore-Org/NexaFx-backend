@@ -7,6 +7,17 @@ import {
 import { Logger } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
 import { JwtService } from '@nestjs/jwt';
+import { UsersService } from '../users/users.service';
+import { validateAuthenticatedUser, JwtPayload } from '../auth/authenticated-user';
+
+function parseAllowedOrigins(raw?: string): string[] | boolean {
+  if (!raw) return false;
+  const origins = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return origins.length ? origins : false;
+}
 
 export const NOTIFICATION_EVENT = 'notification';
 
@@ -16,13 +27,16 @@ export const NOTIFICATION_EVENT = 'notification';
  * CORS origin is taken from ALLOWED_ORIGINS env variable.
  */
 @WebSocketGateway({
-  cors: { origin: process.env.ALLOWED_ORIGINS },
+  cors: { origin: parseAllowedOrigins(process.env.ALLOWED_ORIGINS) },
   namespace: '/notifications',
 })
 export class NotificationsGateway
   implements OnGatewayConnection, OnGatewayDisconnect
 {
-  constructor(private readonly jwtService: JwtService) {}
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly usersService: UsersService,
+  ) {}
 
   @WebSocketServer()
   server: Server;
@@ -37,19 +51,40 @@ export class NotificationsGateway
       const token = client.handshake.auth?.token;
       if (!token) throw new Error('Missing token');
       const raw = token.startsWith('Bearer ') ? token.slice(7) : token;
-      const payload = await this.jwtService.verifyAsync(raw);
-      if (payload.partial_auth || payload.impersonation) {
+      const payload = await this.jwtService.verifyAsync<JwtPayload & { exp?: number }>(raw);
+
+      if (payload.authStage === 'partial_auth' || payload.isImpersonation) {
         throw new Error('Partial auth or impersonation token not allowed');
       }
-      const userId = payload.sub?.toString();
-      if (!userId) throw new Error('Invalid token payload');
 
+      const user = await this.validateUser(payload);
+      if (user.authStage === 'partial_auth' || user.isImpersonation) {
+        throw new Error('Partial auth or impersonation token not allowed');
+      }
+
+      const userId = user.userId;
       const room = `user:${userId}`;
       await client.join(room);
       if (!NotificationsGateway.userSockets.has(userId)) {
         NotificationsGateway.userSockets.set(userId, new Set());
       }
       NotificationsGateway.userSockets.get(userId)!.add(client);
+
+      // Disconnect when token expires
+      if (payload.exp) {
+        const msUntilExpiry = payload.exp * 1000 - Date.now();
+        if (msUntilExpiry <= 0) {
+          throw new Error('Token expired');
+        }
+        setTimeout(() => {
+          try {
+            client.disconnect(true);
+          } catch {
+            // ignore
+          }
+        }, msUntilExpiry);
+      }
+
       this.logger.log(`Socket ${client.id} connected, joined ${room}`);
     } catch (err) {
       this.logger.warn(
@@ -57,6 +92,10 @@ export class NotificationsGateway
       );
       client.disconnect(true);
     }
+  }
+
+  private async validateUser(payload: JwtPayload) {
+    return validateAuthenticatedUser(this.usersService, payload);
   }
 
   /** Cleanup on disconnection */

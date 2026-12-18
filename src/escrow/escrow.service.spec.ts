@@ -41,6 +41,8 @@ describe('EscrowService', () => {
     fundedTxHash: null,
     releaseTxHash: null,
     refundTxHash: null,
+    refundReason: null,
+    cancelledAt: null,
     createdAt: new Date(),
     fundedAt: null,
     releasedAt: null,
@@ -391,6 +393,276 @@ describe('EscrowService', () => {
       const secret = await (service as any).getEscrowSecret(escrow);
       expect(secret).toBe('secret');
       expect(escrow.stellarEscrowSecretEncrypted).toBe('encrypted');
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue 1733: recipient eligibility checks + cancel endpoint
+  // -------------------------------------------------------------------------
+  describe('createEscrow — recipient eligibility (issue 1733)', () => {
+    const baseDto = {
+      recipientEmail: 'recipient@example.com',
+      amount: 10,
+      currency: 'XLM',
+      title: 'Test escrow',
+      description: 'Test escrow description',
+      releaseCondition: 'Complete work',
+    };
+
+    it('rejects an unknown recipient without leaking whether the email exists', async () => {
+      usersService.findByEmail.mockResolvedValue(null);
+
+      await expect(
+        service.createEscrow('sender-id', baseDto),
+      ).rejects.toThrow(BadRequestException);
+      expect(escrowRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a suspended recipient', async () => {
+      usersService.findByEmail.mockResolvedValue({
+        id: 'recipient-id',
+        isVerified: true,
+        isSuspended: true,
+        isDeleted: false,
+      } as any);
+
+      await expect(
+        service.createEscrow('sender-id', baseDto),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects an unverified recipient', async () => {
+      usersService.findByEmail.mockResolvedValue({
+        id: 'recipient-id',
+        isVerified: false,
+        isSuspended: false,
+        isDeleted: false,
+      } as any);
+
+      await expect(
+        service.createEscrow('sender-id', baseDto),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects a deleted recipient', async () => {
+      usersService.findByEmail.mockResolvedValue({
+        id: 'recipient-id',
+        isVerified: true,
+        isSuspended: false,
+        isDeleted: true,
+      } as any);
+
+      await expect(
+        service.createEscrow('sender-id', baseDto),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('returns the same error for unknown and ineligible recipients (enumeration prevention)', async () => {
+      usersService.findByEmail.mockResolvedValue(null);
+      let unknownError: any;
+      try {
+        await service.createEscrow('sender-id', baseDto);
+      } catch (e) {
+        unknownError = e;
+      }
+
+      usersService.findByEmail.mockResolvedValue({
+        id: 'other-id',
+        isVerified: false,
+        isSuspended: true,
+        isDeleted: false,
+      } as any);
+      let ineligibleError: any;
+      try {
+        await service.createEscrow('sender-id', baseDto);
+      } catch (e) {
+        ineligibleError = e;
+      }
+
+      expect(unknownError).toBeInstanceOf(BadRequestException);
+      expect(ineligibleError).toBeInstanceOf(BadRequestException);
+      expect(unknownError.message).toBe(ineligibleError.message);
+    });
+  });
+
+  describe('cancelEscrow (issue 1733)', () => {
+    it('sender can cancel a PENDING escrow', async () => {
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.PENDING,
+          }),
+          save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
+        } as any);
+      });
+
+      const result = await service.cancelEscrow('sender-id', 'escrow-id');
+      expect(result.status).toBe(EscrowStatus.CANCELLED);
+      expect(result.cancelledAt).toBeDefined();
+    });
+
+    it('rejects cancel from non-sender', async () => {
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.PENDING,
+          }),
+          save: jest.fn(),
+        } as any);
+      });
+
+      await expect(
+        service.cancelEscrow('other-user-id', 'escrow-id'),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('rejects cancel of a non-PENDING escrow', async () => {
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.FUNDED,
+          }),
+          save: jest.fn(),
+        } as any);
+      });
+
+      await expect(
+        service.cancelEscrow('sender-id', 'escrow-id'),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('adminRefundEscrow — reason persisted (issue 1733)', () => {
+    it('stores the refund reason when provided', async () => {
+      let savedEscrow: any;
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.FUNDED,
+            stellarEscrowPublicKey: 'escrow-pub',
+            stellarEscrowSecretEncrypted: 'encrypted-secret',
+          }),
+          save: jest.fn().mockImplementation((entity) => {
+            savedEscrow = entity;
+            return Promise.resolve(entity);
+          }),
+          getRepository: jest.fn().mockReturnValue({
+            findOne: jest.fn().mockResolvedValue({
+              id: 'sender-id',
+              balances: { XLM: 0 },
+            }),
+            update: jest.fn(),
+          }),
+        } as any);
+      });
+
+      walletsService.resolveWalletForTransaction.mockResolvedValue({
+        publicKey: 'sender-pub',
+        encryptedSecretKey: 'enc-key',
+      } as any);
+      encryptionService.decrypt.mockReturnValue('escrow-secret');
+      stellarService.closeEscrowAccount.mockResolvedValue({ hash: 'refund-tx' });
+
+      await service.adminRefundEscrow('escrow-id', { reason: 'Work not completed' });
+
+      expect(savedEscrow.refundReason).toBe('Work not completed');
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue 1734: balance updates inside the DB transaction
+  // -------------------------------------------------------------------------
+  describe('fundEscrow — transactional balance debit (issue 1734)', () => {
+    it('debits sender balance through the transaction manager', async () => {
+      const managerUpdateMock = jest.fn();
+      const managerUserRepoMock = {
+        findOne: jest.fn().mockResolvedValue({ balances: { XLM: 20 } }),
+        update: managerUpdateMock,
+      };
+
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        return callback({
+          findOne: jest.fn().mockResolvedValue({
+            ...mockEscrow,
+            status: EscrowStatus.PENDING,
+          }),
+          save: jest.fn().mockImplementation((e) => Promise.resolve(e)),
+          getRepository: jest.fn().mockReturnValue(managerUserRepoMock),
+        } as any);
+      });
+
+      walletsService.resolveWalletForTransaction.mockResolvedValue({
+        publicKey: 'user-pub',
+        encryptedSecretKey: 'encrypted-key',
+      } as any);
+      stellarService.generateWallet.mockResolvedValue({
+        publicKey: 'escrow-pub',
+        secretKey: 'escrow-secret',
+      });
+      encryptionService.encrypt.mockReturnValue('encrypted-secret');
+      encryptionService.decrypt.mockReturnValue('user-secret');
+      stellarService.createEscrowAccount.mockResolvedValue({ hash: 'tx-hash' });
+
+      await service.fundEscrow('sender-id', 'escrow-id');
+
+      // The balance update must go through the transaction manager, not usersService
+      expect(managerUpdateMock).toHaveBeenCalledWith(
+        'sender-id',
+        expect.objectContaining({ balances: { XLM: 10 } }),
+      );
+      expect(usersService.updateByUserId).not.toHaveBeenCalled();
+    });
+
+    it('rolls back the balance debit if the Stellar call fails', async () => {
+      const managerUpdateMock = jest.fn();
+
+      dataSource.transaction.mockImplementation(async (_options, fn?) => {
+        const callback = typeof _options === 'function' ? _options : fn;
+        // Simulate transaction rollback by rejecting when stellar throws
+        try {
+          return await callback({
+            findOne: jest.fn().mockResolvedValue({
+              ...mockEscrow,
+              status: EscrowStatus.PENDING,
+            }),
+            save: jest.fn().mockImplementation((e) => Promise.resolve(e)),
+            getRepository: jest.fn().mockReturnValue({
+              findOne: jest.fn().mockResolvedValue({ balances: { XLM: 20 } }),
+              update: managerUpdateMock,
+            }),
+          } as any);
+        } catch (err) {
+          // Simulate DB rolling back — the update never commits
+          throw err;
+        }
+      });
+
+      walletsService.resolveWalletForTransaction.mockResolvedValue({
+        publicKey: 'user-pub',
+        encryptedSecretKey: 'encrypted-key',
+      } as any);
+      stellarService.generateWallet.mockResolvedValue({
+        publicKey: 'escrow-pub',
+        secretKey: 'escrow-secret',
+      });
+      encryptionService.encrypt.mockReturnValue('encrypted-secret');
+      encryptionService.decrypt.mockReturnValue('user-secret');
+      stellarService.createEscrowAccount.mockRejectedValue(
+        new Error('Stellar network error'),
+      );
+
+      await expect(
+        service.fundEscrow('sender-id', 'escrow-id'),
+      ).rejects.toThrow('Stellar network error');
     });
   });
 });

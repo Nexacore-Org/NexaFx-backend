@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,6 +10,7 @@ import { LessThanOrEqual, Repository } from 'typeorm';
 import Decimal from 'decimal.js';
 import { RateAlert, RateAlertCondition } from './entities/rate-alert.entity';
 import { CreateRateAlertDto } from './dto/create-rate-alert.dto';
+import { ListRateAlertsDto } from './dto/list-rate-alert.dto';
 import { RateAlertResponseDto } from './dto/rate-alert-response.dto';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -19,6 +21,12 @@ import { CurrenciesService } from '../currencies/currencies.service';
 import { WebhookService } from '../webhooks/services/webhook.service';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
+import type { PaginatedRateAlertsDto } from './rate-alerts.controller';
+
+/** Configurable per-user active alert cap. Default: 20. */
+const MAX_ACTIVE_ALERTS_PER_USER = Number(
+  process.env.MAX_ACTIVE_ALERTS_PER_USER ?? 20,
+);
 
 export interface RateAlertCheckResult {
   checked: number;
@@ -59,6 +67,33 @@ export class RateAlertsService {
       this.currenciesService.validateCurrency(toCurrency),
     ]);
 
+    // Enforce per-user active alert cap.
+    const activeCount = await this.rateAlertsRepository.count({
+      where: { userId, isActive: true },
+    });
+    if (activeCount >= MAX_ACTIVE_ALERTS_PER_USER) {
+      throw new BadRequestException(
+        `You may have at most ${MAX_ACTIVE_ALERTS_PER_USER} active rate alerts`,
+      );
+    }
+
+    // Reject exact duplicates (same user/from/to/condition/targetRate that are still active).
+    const existing = await this.rateAlertsRepository.findOne({
+      where: {
+        userId,
+        fromCurrency,
+        toCurrency,
+        condition: dto.condition,
+        targetRate: dto.targetRate.toString(),
+        isActive: true,
+      },
+    });
+    if (existing) {
+      throw new ConflictException(
+        'An identical active rate alert already exists',
+      );
+    }
+
     const alert = this.rateAlertsRepository.create({
       userId,
       fromCurrency,
@@ -68,6 +103,7 @@ export class RateAlertsService {
       recurring: dto.recurring ?? false,
       isActive: true,
       triggeredAt: null,
+      notifiedAt: null,
     });
 
     const saved = await this.rateAlertsRepository.save(alert);
@@ -75,13 +111,27 @@ export class RateAlertsService {
     return this.toResponseDto(saved);
   }
 
-  async getUserAlerts(userId: string): Promise<RateAlertResponseDto[]> {
-    const alerts = await this.rateAlertsRepository.find({
+  async getUserAlerts(
+    userId: string,
+    query?: ListRateAlertsDto,
+  ): Promise<PaginatedRateAlertsDto> {
+    const page = query?.page ?? 1;
+    const limit = Math.min(query?.limit ?? 25, 100);
+    const skip = (page - 1) * limit;
+
+    const [alerts, total] = await this.rateAlertsRepository.findAndCount({
       where: { userId },
       order: { createdAt: 'DESC' },
+      skip,
+      take: limit,
     });
 
-    return alerts.map((alert) => this.toResponseDto(alert));
+    return {
+      data: alerts.map((alert) => this.toResponseDto(alert)),
+      total,
+      page,
+      limit,
+    };
   }
 
   async deleteAlert(userId: string, alertId: string): Promise<void> {
@@ -115,6 +165,9 @@ export class RateAlertsService {
 
     alert.isActive = true;
     alert.triggeredAt = null;
+    if ('notifiedAt' in alert) {
+      (alert as any).notifiedAt = null;
+    }
 
     const saved = await this.rateAlertsRepository.save(alert);
 
@@ -209,6 +262,18 @@ export class RateAlertsService {
     const currentRateNum = currentRate.toNumber();
     const now = new Date();
 
+    // Atomically claim the alert before dispatching side effects.
+    const claim = await this.rateAlertsRepository
+      .createQueryBuilder()
+      .update(RateAlert)
+      .set({ isActive: false, triggeredAt: now })
+      .where('id = :id AND "isActive" = true', { id: alert.id })
+      .execute();
+
+    if (!claim.affected || claim.affected === 0) {
+      return;
+    }
+
     await this.notificationsService.dispatch(
       alert.userId,
       NotificationType.RATE_ALERT_TRIGGERED,
@@ -237,15 +302,6 @@ export class RateAlertsService {
           `Failed to append rate alert trigger activity: ${err.message}`,
         ),
       );
-
-    // Atomically deactivate only if still active, preventing a double-trigger
-    // when multiple scheduler instances evaluate the same alert concurrently.
-    await this.rateAlertsRepository
-      .createQueryBuilder()
-      .update(RateAlert)
-      .set({ isActive: false, triggeredAt: now })
-      .where('id = :id AND "isActive" = true', { id: alert.id })
-      .execute();
 
     await this.auditLogsService.logSystemEvent(
       AuditAction.RATE_ALERT_TRIGGERED,
@@ -292,51 +348,7 @@ export class RateAlertsService {
 
     return recurringAlerts.length;
   }
-// src/rate-alerts/rate-alerts.service.ts
-// (Locate and update the triggerAlert method roughly as follows:)
 
-async triggerAlert(alertId: string, currentRate: number): Promise<boolean> {
-  // 1. Perform the atomic claim FIRST using a conditional update
-  const updateResult = await this.rateAlertRepository.update(
-    { id: alertId, isActive: true }, // Ensures it hasn't already been triggered in this window
-    { isActive: false, lastTriggeredAt: new Date() }
-  );
-
-  // If affected is 0, another scheduler instance already claimed and triggered this alert
-  if (!updateResult.affected || updateResult.affected === 0) {
-    return false;
-  }
-
-  // 2. Only proceed with notifications, feed items, audit logs, and webhooks AFTER a successful claim
-  try {
-    const alert = await this.rateAlertRepository.findOne({ where: { id: alertId } });
-    if (!alert) return false;
-
-    // Dispatch notification
-    await this.notificationsService.dispatch({
-      recipientId: alert.userId,
-      channel: alert.notificationChannel || 'EMAIL',
-      payload: {
-        title: 'Rate Alert Triggered',
-        message: `Your rate alert for ${alert.currencyPair} has been triggered at rate ${currentRate}`,
-      },
-    });
-
-    // Append unified activity feed
-    await this.activityFeedService.append({
-      userId: alert.userId,
-      type: 'RATE_ALERT',
-      title: 'Rate Alert Triggered',
-      description: `Target rate reached for ${alert.currencyPair}`,
-    });
-
-    return true;
-  } catch (error) {
-    this.logger.error(`Failed to dispatch notifications for rate alert ${alertId}: ${error.message}`);
-    // Optional: rollback or handle failure state if required by business logic
-    throw error;
-  }
-}
   private toResponseDto(alert: RateAlert): RateAlertResponseDto {
     return {
       id: alert.id,
@@ -348,6 +360,7 @@ async triggerAlert(alertId: string, currentRate: number): Promise<boolean> {
       isActive: alert.isActive,
       recurring: alert.recurring,
       triggeredAt: alert.triggeredAt,
+      notifiedAt: alert.notifiedAt ?? null,
       createdAt: alert.createdAt,
     };
   }

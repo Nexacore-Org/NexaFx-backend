@@ -137,16 +137,25 @@ export class NotificationsService {
       userId,
       type,
     );
-    const notification = channels.inAppEnabled
-      ? await this.create(userId, type, title, body, data)
-      : null;
+
+    // #1724: attempt in-app insert but do NOT let its failure block push/email.
+    let notification: Notification | null = null;
+    if (channels.inAppEnabled) {
+      try {
+        notification = await this.create(userId, type, title, body, data);
+      } catch (error) {
+        this.logger.error(
+          `In-app notification insert failed for user ${userId} (type=${type}): ${error instanceof Error ? error.message : String(error)}. Push and email will still be attempted.`,
+        );
+      }
+    }
 
     try {
       if (channels.pushEnabled) {
         const notificationData =
           notification?.data ?? this.resolveActionUrl(type, data);
         const fcmData = buildFcmData(type, {
-          notificationId: String(notificationData.notificationId ?? ''),
+          notificationId: String(notification?.id ?? notificationData.notificationId ?? ''),
           resourceId:
             notificationData.transactionId ??
             notificationData.resourceId ??
@@ -323,5 +332,21 @@ export class NotificationsService {
         `Failed to enqueue notification email to ${to}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  async createMany(dtos: CreateNotificationDto[]): Promise<void> {
+    if (!dtos.length) return;
+    const entities = dtos.map((dto) =>
+      this.notificationRepository.create({
+        userId: dto.userId,
+        type: dto.type as any,
+        title: dto.title,
+        body: dto.message,
+        message: dto.message,
+        priority: (dto.priority as any) ?? 'NORMAL',
+        metadata: dto.metadata ?? {},
+      } as any),
+    );
+    await this.notificationRepository.save(entities);
   }
 }

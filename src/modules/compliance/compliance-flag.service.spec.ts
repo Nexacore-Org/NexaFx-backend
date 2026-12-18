@@ -11,7 +11,7 @@ const mockFlagRepo = {
   findOneOrFail: jest.fn(),
   findAndCount: jest.fn(),
   count: jest.fn(),
-  find: jest.fn(),
+  find: jest.fn().mockResolvedValue([]),
 };
 
 const mockSarRepo = {

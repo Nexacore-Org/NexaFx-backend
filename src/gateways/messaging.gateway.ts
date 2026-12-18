@@ -6,8 +6,13 @@ import {
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { UseGuards, Logger } from '@nestjs/common';
-import { WsJwtGuard } from './ws-jwt.guard';
+import { Logger } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { UsersService } from '../users/users.service';
+import {
+  validateAuthenticatedUser,
+  type JwtPayload,
+} from '../auth/authenticated-user';
 
 interface ConnectedUser {
   socketId: string;
@@ -21,7 +26,6 @@ interface ConnectedUser {
     credentials: true,
   },
 })
-@UseGuards(WsJwtGuard)
 export class MessagingGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
@@ -31,23 +35,56 @@ export class MessagingGateway
   private readonly logger = new Logger(MessagingGateway.name);
   private readonly connectedUsers = new Map<string, ConnectedUser>();
 
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly usersService: UsersService,
+  ) {}
+
   afterInit() {
     this.logger.log('MessagingGateway initialized');
   }
 
+  /**
+   * #1723: Authenticate at connection time so client.data.user is populated
+   * before handleConnection body runs. Unauthenticated sockets are
+   * disconnected immediately.
+   */
   async handleConnection(client: Socket) {
-    const payload = client.data.user as { userId?: string } | undefined;
-    const userId = payload?.userId;
-    if (userId) {
-      await client.join(`user:${userId}`);
-      this.connectedUsers.set(userId, {
-        socketId: client.id,
-        lastSeen: new Date(),
-      });
-      this.logger.debug(
-        `User ${userId} connected to messaging (socket: ${client.id})`,
-      );
+    const rawToken = client.handshake.auth?.token as string | undefined;
+    const token = rawToken?.startsWith('Bearer ')
+      ? rawToken.slice(7)
+      : rawToken;
+
+    if (!token) {
+      client.emit('error', { message: 'Unauthorized' });
+      client.disconnect(true);
+      return;
     }
+
+    try {
+      const payload = await this.jwtService.verifyAsync<JwtPayload>(token);
+      if (payload.authStage === 'partial_auth') {
+        throw new Error('Two-factor verification required');
+      }
+      client.data.user = await validateAuthenticatedUser(
+        this.usersService,
+        payload,
+      );
+    } catch {
+      client.emit('error', { message: 'Unauthorized' });
+      client.disconnect(true);
+      return;
+    }
+
+    const userId: string = (client.data.user as { userId: string }).userId;
+    await client.join(`user:${userId}`);
+    this.connectedUsers.set(userId, {
+      socketId: client.id,
+      lastSeen: new Date(),
+    });
+    this.logger.debug(
+      `User ${userId} connected to messaging (socket: ${client.id})`,
+    );
   }
 
   handleDisconnect(client: Socket) {

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,6 +10,7 @@ import { LessThanOrEqual, Repository } from 'typeorm';
 import Decimal from 'decimal.js';
 import { RateAlert, RateAlertCondition } from './entities/rate-alert.entity';
 import { CreateRateAlertDto } from './dto/create-rate-alert.dto';
+import { ListRateAlertsDto } from './dto/list-rate-alert.dto';
 import { RateAlertResponseDto } from './dto/rate-alert-response.dto';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -19,6 +21,12 @@ import { CurrenciesService } from '../currencies/currencies.service';
 import { WebhookService } from '../webhooks/services/webhook.service';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
+import type { PaginatedRateAlertsDto } from './rate-alerts.controller';
+
+/** Configurable per-user active alert cap. Default: 20. */
+const MAX_ACTIVE_ALERTS_PER_USER = Number(
+  process.env.MAX_ACTIVE_ALERTS_PER_USER ?? 20,
+);
 
 export interface RateAlertCheckResult {
   checked: number;
@@ -59,6 +67,33 @@ export class RateAlertsService {
       this.currenciesService.validateCurrency(toCurrency),
     ]);
 
+    // Enforce per-user active alert cap.
+    const activeCount = await this.rateAlertsRepository.count({
+      where: { userId, isActive: true },
+    });
+    if (activeCount >= MAX_ACTIVE_ALERTS_PER_USER) {
+      throw new BadRequestException(
+        `You may have at most ${MAX_ACTIVE_ALERTS_PER_USER} active rate alerts`,
+      );
+    }
+
+    // Reject exact duplicates (same user/from/to/condition/targetRate that are still active).
+    const existing = await this.rateAlertsRepository.findOne({
+      where: {
+        userId,
+        fromCurrency,
+        toCurrency,
+        condition: dto.condition,
+        targetRate: dto.targetRate.toString(),
+        isActive: true,
+      },
+    });
+    if (existing) {
+      throw new ConflictException(
+        'An identical active rate alert already exists',
+      );
+    }
+
     const alert = this.rateAlertsRepository.create({
       userId,
       fromCurrency,
@@ -76,13 +111,27 @@ export class RateAlertsService {
     return this.toResponseDto(saved);
   }
 
-  async getUserAlerts(userId: string): Promise<RateAlertResponseDto[]> {
-    const alerts = await this.rateAlertsRepository.find({
+  async getUserAlerts(
+    userId: string,
+    query?: ListRateAlertsDto,
+  ): Promise<PaginatedRateAlertsDto> {
+    const page = query?.page ?? 1;
+    const limit = Math.min(query?.limit ?? 25, 100);
+    const skip = (page - 1) * limit;
+
+    const [alerts, total] = await this.rateAlertsRepository.findAndCount({
       where: { userId },
       order: { createdAt: 'DESC' },
+      skip,
+      take: limit,
     });
 
-    return alerts.map((alert) => this.toResponseDto(alert));
+    return {
+      data: alerts.map((alert) => this.toResponseDto(alert)),
+      total,
+      page,
+      limit,
+    };
   }
 
   async deleteAlert(userId: string, alertId: string): Promise<void> {
@@ -274,6 +323,30 @@ export class RateAlertsService {
       .catch((err) =>
         this.logger.error(`Webhook dispatch failed: ${err.message}`),
       );
+  }
+
+  private async reactivateRecurringAlerts(): Promise<number> {
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+    const recurringAlerts = await this.rateAlertsRepository.find({
+      where: {
+        recurring: true,
+        isActive: false,
+        triggeredAt: LessThanOrEqual(cutoff),
+      },
+    });
+
+    if (recurringAlerts.length === 0) {
+      return 0;
+    }
+
+    recurringAlerts.forEach((alert) => {
+      alert.isActive = true;
+    });
+
+    await this.rateAlertsRepository.save(recurringAlerts);
+
+    return recurringAlerts.length;
   }
 
   private toResponseDto(alert: RateAlert): RateAlertResponseDto {

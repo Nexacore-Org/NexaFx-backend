@@ -6,6 +6,8 @@ import {
   IsBoolean,
   ValidateNested,
   Min,
+  Max,
+  IsIn,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { MicroSavingsTriggerType } from '../entities/micro-savings-rule.entity';
@@ -37,7 +39,7 @@ export class CreateMicroSavingsRuleDto {
   @IsUUID()
   targetVaultId: string;
 
-  @IsEnum(MicroSavingsTriggerType)
+  @IsIn([MicroSavingsTriggerType.PER_TRANSACTION, MicroSavingsTriggerType.BALANCE_THRESHOLD])
   triggerType: MicroSavingsTriggerType;
 
   @IsNumber()

@@ -117,7 +117,7 @@ export class TaxService {
         gainLossUsd: null,
         holdingPeriodDays: null,
         acquiredAt: date,
-        taxYear: date.getFullYear(),
+        taxYear: this.calculateTaxYear(date),
       });
       await this.taxEventRepository.save(event);
 
@@ -195,7 +195,7 @@ export class TaxService {
         gainLossUsd: null,
         holdingPeriodDays: null,
         acquiredAt: date,
-        taxYear: date.getFullYear(),
+        taxYear: this.calculateTaxYear(date),
       });
       await this.taxEventRepository.save(event);
 
@@ -318,6 +318,21 @@ export class TaxService {
           (transaction.createdAt.getTime() - lot.acquiredAt.getTime()) /
             (1000 * 60 * 60 * 24),
         );
+      const taxEvent = this.taxEventRepository.create({
+        userId,
+        transactionId: transaction.id,
+        eventType: TaxEventType.DISPOSAL,
+        currency: disposalCurrency.toUpperCase(),
+        quantity: matchQty.toFixed(8),
+        priceUsdAtEvent: disposalPriceUsd.toFixed(8),
+        costBasisUsd: costBasisUsd.toFixed(8),
+        proceedsUsd: proceedsUsd.toFixed(8),
+        gainLossUsd: gainLossUsd.toFixed(8),
+        holdingPeriodDays,
+        acquiredAt: lot.acquiredAt,
+        taxYear: this.calculateTaxYear(transaction.createdAt),
+      });
+      await this.taxEventRepository.save(taxEvent);
 
         const taxEvent = manager.getRepository(TaxEvent).create({
           userId,
@@ -357,15 +372,43 @@ export class TaxService {
         await manager.getRepository(TaxEvent).save(taxEvent);
       }
     });
+    // Handle remaining portion when user didn't have enough lots (e.g. short sale or incomplete historical lots)
+    if (remainingToDispose.greaterThan(0)) {
+      const proceedsUsd = remainingToDispose.mul(disposalPriceUsd);
+      const taxEvent = this.taxEventRepository.create({
+        userId,
+        transactionId: transaction.id,
+        eventType: TaxEventType.DISPOSAL,
+        currency: disposalCurrency.toUpperCase(),
+        quantity: remainingToDispose.toFixed(8),
+        priceUsdAtEvent: disposalPriceUsd.toFixed(8),
+        costBasisUsd: '0.00000000',
+        proceedsUsd: proceedsUsd.toFixed(8),
+        gainLossUsd: proceedsUsd.toFixed(8),
+        holdingPeriodDays: null,
+        acquiredAt: null,
+        taxYear: this.calculateTaxYear(transaction.createdAt),
+      });
+      await this.taxEventRepository.save(taxEvent);
+    }
   }
 
   /**
    * Get annual tax summary for a given year
    */
-  async getSummary(userId: string, year: number) {
-    const events = await this.taxEventRepository.find({
-      where: { userId, taxYear: year, eventType: TaxEventType.DISPOSAL },
-    });
+  async getSummary(
+    userId: string,
+    year: number,
+    jurisdiction: TaxExportJurisdiction | string = 'STANDARD',
+  ) {
+    const { startDate, endDate } = this.getTaxYearDateRange(year, jurisdiction);
+    const events = await this.taxEventRepository
+      .createQueryBuilder('event')
+      .where('event.userId = :userId', { userId })
+      .andWhere('event.eventType = :eventType', { eventType: TaxEventType.DISPOSAL })
+      .andWhere('event.createdAt >= :startDate', { startDate })
+      .andWhere('event.createdAt <= :endDate', { endDate })
+      .getMany();
 
     let totalCapitalGainsUsd = new Decimal(0);
     let totalProceedsUsd = new Decimal(0);
@@ -495,11 +538,18 @@ export class TaxService {
     });
 
     try {
-      const events = await this.taxEventRepository.find({
-        where: { userId: job.userId, taxYear: job.year },
-        relations: ['transaction'],
-        order: { createdAt: 'ASC' },
-      });
+      const { startDate, endDate } = this.getTaxYearDateRange(
+        job.year,
+        job.jurisdiction,
+      );
+      const events = await this.taxEventRepository
+        .createQueryBuilder('event')
+        .leftJoinAndSelect('event.transaction', 'transaction')
+        .where('event.userId = :userId', { userId: job.userId })
+        .andWhere('event.createdAt >= :startDate', { startDate })
+        .andWhere('event.createdAt <= :endDate', { endDate })
+        .orderBy('event.createdAt', 'ASC')
+        .getMany();
 
       const csvContent = await this.generateCsvContent(
         events,
@@ -636,17 +686,5 @@ export class TaxService {
     };
   }
 
-  async processExportJob(userId: string, taxYear: number, jurisdiction: string): Promise<TaxEvent[]> {
-    const { startDate, endDate } = this.getTaxYearDateRange(taxYear, jurisdiction);
-
-    this.logger.log(`Generating tax export for user ${userId}, jurisdiction ${jurisdiction}, year ${taxYear} [Range: ${startDate.toISOString()} to ${endDate.toISOString()}]`);
-
-    // Query events filtered by exact UTC date range rather than static taxYear column
-    return this.taxEventRepository
-      .createQueryBuilder('event')
-      .where('event.userId = :userId', { userId })
-      .andWhere('event.createdAt >= :startDate', { startDate })
-      .andWhere('event.createdAt <= :endDate', { endDate })
-      .getMany();
-  }
 }
+

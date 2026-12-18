@@ -5,10 +5,14 @@ import {
   CreateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
+  Unique,
 } from 'typeorm';
 import { MicroSavingsRule } from './micro-savings-rule.entity';
 
 @Entity('micro_savings_contributions')
+@Unique(['ruleId', 'sourceTransactionId'])
+@Index(['ruleId', 'createdAt'])
 export class MicroSavingsContribution {
   @PrimaryGeneratedColumn('uuid')
   id: string;

@@ -6,10 +6,11 @@ import { MicroSavingsService } from './micro-savings.service';
 import { MicroSavingsController } from './micro-savings.controller';
 import { VaultsModule } from '../../vaults/vaults.module';
 import { UsersModule } from '../../users/users.module';
+import { SavingsVault } from '../../vaults/entities/savings-vault.entity';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([MicroSavingsRule, MicroSavingsContribution]),
+    TypeOrmModule.forFeature([MicroSavingsRule, MicroSavingsContribution, SavingsVault]),
     VaultsModule,
     UsersModule,
   ],

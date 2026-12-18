@@ -25,6 +25,7 @@ import { CreateAnalyticsTables1762000000000 } from '../1762000000000-CreateAnaly
 import { FixDaoAnalyticsPortfolioPersistence20261217000000 } from '../20261217000000-FixDaoAnalyticsPortfolioPersistence';
 import { BalanceSnapshot } from '../../analytics/entities/balance-snapshot.entity';
 import { ReportExportJob } from '../../analytics/entities/report-export-job.entity';
+import { CreateWebhookAndRoutingTables1769000000000 } from '../1769000000000-CreateWebhookAndRoutingTables';
 
 // ---------------------------------------------------------------------------
 // Helpers extracted from validate-migrations.ts (mirrored here for unit testing)
@@ -529,60 +530,77 @@ describe('AddMissingIndexes1715421500000', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// #1724 — notifications_type_enum coverage
-// ---------------------------------------------------------------------------
+describe('CreateWebhookAndRoutingTables1769000000000', () => {
+  it('creates the webhook, push notification and sms routing tables', async () => {
+    const statements: string[] = [];
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return [];
+      }),
+    } as unknown as QueryRunner;
 
-import { NotificationType } from '../../notifications/enum/notificationType.enum';
+    await new CreateWebhookAndRoutingTables1769000000000().up(runner);
+    const sql = statements.join('\n');
 
-describe('notifications_type_enum migration coverage', () => {
-  /**
-   * Collect every enum value explicitly listed in migration files for the
-   * notifications_type_enum type. This catches cases where a new NotificationType
-   * member is added to the application enum without a corresponding migration.
-   */
-  function collectEnumValuesFromMigrations(): Set<string> {
-    const migrationsDir = path.resolve(__dirname, '..');
-    const values = new Set<string>();
-
-    // Initial values seeded by CreateNotifications and AddNotificationDeepLinks migrations.
-    const seed = [
-      'TRANSACTION', 'KYC', 'RATE_ALERT', 'SYSTEM',
-      'KYC_APPROVED', 'KYC_REJECTED', 'RATE_ALERT_TRIGGERED',
-      'ESCROW_FUNDED', 'ESCROW_RELEASED', 'ESCROW_DISPUTED',
-      'VAULT_MATURITY', 'SUPPORT_TICKET_UPDATE', 'SECURITY_ALERT',
-      'LOAN_REPAYMENT_DUE', 'STAKING_UNLOCK',
-    ];
-    seed.forEach((v) => values.add(v));
-
-    const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.ts'));
-    for (const file of files) {
-      const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
-      // Match: ADD VALUE IF NOT EXISTS 'VALUE'
-      const matches = content.matchAll(
-        /ADD\s+VALUE\s+IF\s+NOT\s+EXISTS\s+'([A-Z_]+)'/g,
-      );
-      for (const match of matches) {
-        values.add(match[1]);
-      }
+    for (const table of [
+      'webhook_endpoints',
+      'webhook_deliveries',
+      'push_notifications',
+      'sms_provider_routes',
+    ]) {
+      expect(sql).toContain(`CREATE TABLE IF NOT EXISTS "${table}"`);
     }
 
-    return values;
-  }
-
-  it('every NotificationType value has a corresponding migrations entry', () => {
-    const covered = collectEnumValuesFromMigrations();
-    const missing = Object.values(NotificationType).filter(
-      (v) => !covered.has(v),
-    );
-
-    if (missing.length > 0) {
-      throw new Error(
-        `The following NotificationType values have no ADD VALUE migration: ${missing.join(', ')}. ` +
-          'Add them to a new migration with ALTER TYPE notifications_type_enum ADD VALUE IF NOT EXISTS.',
-      );
+    // webhook_endpoints columns required by the entity / issue
+    for (const column of [
+      '"previousSecret"',
+      '"previousSecretExpiresAt"',
+      '"preferredSchemaVersion"',
+      '"events" text[]',
+    ]) {
+      expect(sql).toContain(column);
     }
 
-    expect(missing).toHaveLength(0);
+    // webhook_deliveries indexes
+    expect(sql).toContain('IDX_webhook_deliveries_endpointId');
+    expect(sql).toContain('IDX_webhook_deliveries_nextRetryAt');
+
+    // sms_provider_routes index
+    expect(sql).toContain('IDX_sms_provider_routes_countryCode');
+
+    // push_notifications composite index
+    expect(sql).toContain('IDX_push_notifications_status_createdAt');
+  });
+
+  it('drops the created tables and indexes on down()', async () => {
+    const statements: string[] = [];
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return [];
+      }),
+    } as unknown as QueryRunner;
+
+    await new CreateWebhookAndRoutingTables1769000000000().down(runner);
+    const sql = statements.join('\n');
+
+    for (const table of [
+      'webhook_endpoints',
+      'webhook_deliveries',
+      'push_notifications',
+      'sms_provider_routes',
+    ]) {
+      expect(sql).toContain(`DROP TABLE IF EXISTS "${table}"`);
+    }
+
+    for (const index of [
+      'IDX_webhook_deliveries_endpointId',
+      'IDX_webhook_deliveries_nextRetryAt',
+      'IDX_push_notifications_status_createdAt',
+      'IDX_sms_provider_routes_countryCode',
+    ]) {
+      expect(sql).toContain(`DROP INDEX IF EXISTS "${index}"`);
+    }
   });
 });

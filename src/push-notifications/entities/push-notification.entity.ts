@@ -13,7 +13,7 @@ export enum PushNotificationStatus {
 }
 
 @Entity('push_notifications')
-@Index(['status', 'createdAt'])
+@Index('IDX_push_notifications_status_createdAt', ['status', 'createdAt'])
 export class PushNotification {
   @PrimaryGeneratedColumn('uuid')
   id: string;

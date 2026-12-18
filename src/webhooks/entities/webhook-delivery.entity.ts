@@ -11,7 +11,7 @@ export class WebhookDelivery {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Index()
+  @Index('IDX_webhook_deliveries_endpointId')
   @Column()
   endpointId: string;
 
@@ -30,7 +30,7 @@ export class WebhookDelivery {
   @Column({ default: 0 })
   attemptCount: number;
 
-  @Index()
+  @Index('IDX_webhook_deliveries_nextRetryAt')
   @Column({ type: 'timestamp', nullable: true })
   nextRetryAt: Date | null;
 

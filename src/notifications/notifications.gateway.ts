@@ -19,6 +19,8 @@ function parseAllowedOrigins(raw?: string): string[] | boolean {
   return origins.length ? origins : false;
 }
 
+export const NOTIFICATION_EVENT = 'notification';
+
 /**
  * WebSocket gateway for real‑time notification delivery.
  * Namespace: /notifications

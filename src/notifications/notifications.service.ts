@@ -13,7 +13,7 @@ import { User } from '../users/user.entity';
 import { FCMService } from '../firebase/fcm.service';
 import { ConfigService } from '@nestjs/config';
 import { MailService } from '../modules/mail/mail.service';
-import { NotificationsGateway } from './notifications.gateway';
+import { NotificationsGateway, NOTIFICATION_EVENT } from './notifications.gateway';
 import { NotificationPreferenceService } from './services/notification-preference.service';
 
 @Injectable()
@@ -184,7 +184,11 @@ export class NotificationsService {
    */
   private emitToUser(notification: Notification): void {
     try {
-      this.notificationsGateway.sendToUser(notification.userId, notification);
+      this.notificationsGateway.sendToUser(
+        notification.userId,
+        NOTIFICATION_EVENT,
+        notification,
+      );
     } catch (error) {
       this.logger.error(
         `Failed to emit real-time notification for user ${notification.userId}: ${error instanceof Error ? error.message : String(error)}`,

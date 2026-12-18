@@ -1,8 +1,8 @@
 import { Injectable, BadRequestException, NotFoundException, UnauthorizedException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { InjectQueue } from '@nestjs/bull';
-import { Queue } from 'bull';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
 import axios from 'axios';
 import * as crypto from 'crypto';
 import * as dns from 'dns';
@@ -12,10 +12,14 @@ import * as ipaddr from 'ipaddr.js';
 import { WebhookEndpoint } from '../entities/webhook-endpoint.entity';
 import { WebhookDelivery } from '../entities/webhook-delivery.entity';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { WebhookSchemaTransformer } from '../../modules/webhooks/schemas';
+import { buildSchemaHeaders } from '../../modules/webhooks/schemas/webhook-schema-version';
 
 const BLOCKED_HOSTNAMES = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|::1)$/i;
 
 const SUPPORTED_SCHEMA_VERSIONS = ['1.0', '2.0'];
+const WEBHOOK_DELIVERY_TIMEOUT_MS = 10_000;
+const MAX_RESPONSE_BODY_LENGTH = 4_000;
 
 /**
  * Ranges that must never be reachable from the webhook worker.
@@ -99,7 +103,7 @@ export function toSafeWebhookSnapshot(data: any): any {
   return snapshot;
 }
 
-function isBlockedAddress(address: string): boolean {
+export function isBlockedAddress(address: string): boolean {
   try {
     let parsed = ipaddr.parse(address);
     if (parsed.kind() === 'ipv6' && (parsed as ipaddr.IPv6).isIPv4MappedAddress()) {
@@ -117,15 +121,15 @@ function isBlockedAddress(address: string): boolean {
  * before it is used for the connection. This pins the validated IP to the
  * actual socket, preventing DNS rebinding between validation and connect.
  */
-function createSsrfSafeAgent(): { http: http.Agent; https: https.Agent } {
-  const lookup: http.AgentOptions['lookup'] = (hostname, options, callback) => {
+export function createSsrfSafeAgent(): { http: http.Agent; https: https.Agent } {
+  const lookup: http.AgentOptions['lookup'] = (hostname, _options, callback) => {
     dns.lookup(hostname, { all: true }, (err, addresses) => {
       if (err) {
         return callback(err, '', 0);
       }
-      const list = Array.isArray(addresses) ? addresses : [addresses];
+      const list = Array.isArray(addresses) ? addresses : [addresses as any];
       for (const entry of list) {
-        if (isBlockedAddress(entry.address)) {
+        if (isBlockedAddress((entry as any).address)) {
           return callback(
             new Error(`Blocked address resolved for host ${hostname}`),
             '',
@@ -133,7 +137,7 @@ function createSsrfSafeAgent(): { http: http.Agent; https: https.Agent } {
           );
         }
       }
-      const first = list[0];
+      const first = list[0] as any;
       if (!first) {
         return callback(new Error(`No address resolved for host ${hostname}`), '', 0);
       }
@@ -142,9 +146,21 @@ function createSsrfSafeAgent(): { http: http.Agent; https: https.Agent } {
   };
 
   return {
-    http: new http.Agent({ lookup }),
-    https: new https.Agent({ lookup }),
+    http: new http.Agent({ lookup } as http.AgentOptions),
+    https: new https.Agent({ lookup } as https.AgentOptions),
   };
+}
+
+export function buildWebhookSignature(
+  secret: string,
+  timestamp: string,
+  rawBody: string,
+): string {
+  const digest = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestamp}.${rawBody}`)
+    .digest('hex');
+  return `v1=${digest}`;
 }
 
 @Injectable()
@@ -284,6 +300,8 @@ export class WebhookService {
 
   /**
    * Rotates the signing secret for an endpoint. The new secret is returned
+   * exactly once; the previous secret is retained so in-flight consumers can
+   * still verify deliveries during the grace window.
    * exactly once; the previous secret is kept for a configurable grace window
    * (default 24 h) so in-flight consumers can still verify deliveries.
    * The plain-text previous secret is never returned by the list/update
@@ -307,6 +325,7 @@ export class WebhookService {
 
     const secret = crypto.randomBytes(32).toString('hex');
     endpoint.previousSecret = endpoint.secret;
+    endpoint.previousSecretExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
     endpoint.previousSecretExpiresAt = expiresAt;
     endpoint.secret = secret;
 
@@ -355,36 +374,122 @@ export class WebhookService {
         continue;
       }
 
-      const payload = {
-        event,
-        eventId,
-        timestamp,
-        data: transaction,
-      };
-
       const delivery = this.deliveryRepo.create({
         endpointId: endpoint.id,
-        event,
-        payload,
-        status: 'pending',
+        eventType: event,
+        payload: {
+          eventId,
+          timestamp,
+          data: transaction,
+        },
+        attemptCount: 0,
       });
 
-      await this.deliveryRepo.save(delivery);
+      const saved = await this.deliveryRepo.save(delivery);
 
-      await this.webhookQueue.add(
-        'deliver',
-        {
-          deliveryId: delivery.id,
-          endpointId: endpoint.id,
-          url: endpoint.url,
-          secret: endpoint.secret,
-          payload,
-        },
-        {
-          attempts: 5,
-          backoff: { type: 'exponential', delay: 5000 },
-        },
-      );
+      await this.webhookQueue.add('deliver', {
+        deliveryId: saved.id,
+      });
     }
+  }
+
+  async processDeliveryJob(deliveryId: string): Promise<void> {
+    const delivery = await this.deliveryRepo.findOne({ where: { id: deliveryId } });
+    if (!delivery) {
+      this.logger.warn(`Webhook delivery ${deliveryId} not found; skipping`);
+      return;
+    }
+
+    if (delivery.deliveredAt) {
+      return;
+    }
+
+    const endpoint = await this.endpointRepo.findOne({
+      where: { id: delivery.endpointId },
+    });
+    if (!endpoint || !endpoint.isActive) {
+      this.logger.warn(
+        `Webhook endpoint ${delivery.endpointId} missing or inactive; skipping delivery ${deliveryId}`,
+      );
+      return;
+    }
+
+    const payload = (delivery.payload ?? {}) as Record<string, any>;
+    const envelope = WebhookSchemaTransformer.transform(
+      delivery.eventType,
+      payload.data ?? payload,
+      endpoint.preferredSchemaVersion,
+      {
+        id: typeof payload.eventId === 'string' ? payload.eventId : delivery.id,
+        timestamp:
+          typeof payload.timestamp === 'string'
+            ? payload.timestamp
+            : delivery.createdAt?.toISOString(),
+      },
+    );
+
+    const rawBody = JSON.stringify(envelope);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signature = buildWebhookSignature(endpoint.secret, timestamp, rawBody);
+    const agents = createSsrfSafeAgent();
+
+    delivery.attemptCount = (delivery.attemptCount ?? 0) + 1;
+
+    try {
+      const response = await axios.post(endpoint.url, rawBody, {
+        timeout: WEBHOOK_DELIVERY_TIMEOUT_MS,
+        httpAgent: agents.http,
+        httpsAgent: agents.https,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-NexaFx-Timestamp': timestamp,
+          'X-NexaFx-Signature': signature,
+          'X-NexaFx-Event': delivery.eventType,
+          'X-NexaFx-Delivery-Id': delivery.id,
+          ...buildSchemaHeaders(envelope.schemaVersion),
+        },
+        // Validate status manually so we persist the response before throwing.
+        validateStatus: () => true,
+        transformRequest: [(data) => data],
+        maxRedirects: 0,
+      });
+
+      delivery.responseStatus = response.status;
+      delivery.responseBody = this.truncateResponseBody(response.data);
+
+      if (response.status >= 200 && response.status < 300) {
+        delivery.deliveredAt = new Date();
+        delivery.nextRetryAt = null;
+        await this.deliveryRepo.save(delivery);
+        return;
+      }
+
+      const error = new Error(`Webhook endpoint responded with status ${response.status}`);
+      (error as any).status = response.status;
+      throw error;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      delivery.responseBody = this.truncateResponseBody(
+        delivery.responseBody ?? message,
+      );
+      if (!delivery.responseStatus && (error as any)?.status) {
+        delivery.responseStatus = (error as any).status;
+      }
+      delivery.nextRetryAt = new Date(Date.now() + 60_000);
+      await this.deliveryRepo.save(delivery);
+      throw error;
+    }
+  }
+
+  private truncateResponseBody(value: unknown): string {
+    const text =
+      typeof value === 'string'
+        ? value
+        : value === undefined || value === null
+          ? ''
+          : JSON.stringify(value);
+    return text.length > MAX_RESPONSE_BODY_LENGTH
+      ? text.slice(0, MAX_RESPONSE_BODY_LENGTH)
+      : text;
   }
 }

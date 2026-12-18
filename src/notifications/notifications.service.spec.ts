@@ -144,6 +144,17 @@ describe('NotificationsService', () => {
       expect(notificationRepo.save).toHaveBeenCalled();
       expect(result).toBeDefined();
     });
+
+    it("emits the real-time notification event to the user's room", async () => {
+      const gateway = (service as any).notificationsGateway;
+      await service.create('user-123', NotificationType.SYSTEM, 'Title', 'Body');
+
+      expect(gateway.sendToUser).toHaveBeenCalledWith(
+        'user-123',
+        'notification',
+        expect.objectContaining({ userId: 'user-123', title: 'Title', body: 'Body' }),
+      );
+    });
   });
 
   describe('dispatch', () => {

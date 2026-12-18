@@ -155,7 +155,7 @@ export class NotificationsService {
         const notificationData =
           notification?.data ?? this.resolveActionUrl(type, data);
         const fcmData = buildFcmData(type, {
-          notificationId: String(notificationData.notificationId ?? ''),
+          notificationId: String(notification?.id ?? notificationData.notificationId ?? ''),
           resourceId:
             notificationData.transactionId ??
             notificationData.resourceId ??
@@ -328,5 +328,21 @@ export class NotificationsService {
         `Failed to enqueue notification email to ${to}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  async createMany(dtos: CreateNotificationDto[]): Promise<void> {
+    if (!dtos.length) return;
+    const entities = dtos.map((dto) =>
+      this.notificationRepository.create({
+        userId: dto.userId,
+        type: dto.type as any,
+        title: dto.title,
+        body: dto.message,
+        message: dto.message,
+        priority: (dto.priority as any) ?? 'NORMAL',
+        metadata: dto.metadata ?? {},
+      } as any),
+    );
+    await this.notificationRepository.save(entities);
   }
 }

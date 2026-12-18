@@ -103,6 +103,7 @@ export class RateAlertsService {
       recurring: dto.recurring ?? false,
       isActive: true,
       triggeredAt: null,
+      notifiedAt: null,
     });
 
     const saved = await this.rateAlertsRepository.save(alert);
@@ -164,6 +165,9 @@ export class RateAlertsService {
 
     alert.isActive = true;
     alert.triggeredAt = null;
+    if ('notifiedAt' in alert) {
+      (alert as any).notifiedAt = null;
+    }
 
     const saved = await this.rateAlertsRepository.save(alert);
 
@@ -258,6 +262,18 @@ export class RateAlertsService {
     const currentRateNum = currentRate.toNumber();
     const now = new Date();
 
+    // Atomically claim the alert before dispatching side effects.
+    const claim = await this.rateAlertsRepository
+      .createQueryBuilder()
+      .update(RateAlert)
+      .set({ isActive: false, triggeredAt: now })
+      .where('id = :id AND "isActive" = true', { id: alert.id })
+      .execute();
+
+    if (!claim.affected || claim.affected === 0) {
+      return;
+    }
+
     await this.notificationsService.dispatch(
       alert.userId,
       NotificationType.RATE_ALERT_TRIGGERED,
@@ -286,15 +302,6 @@ export class RateAlertsService {
           `Failed to append rate alert trigger activity: ${err.message}`,
         ),
       );
-
-    // Atomically deactivate only if still active, preventing a double-trigger
-    // when multiple scheduler instances evaluate the same alert concurrently.
-    await this.rateAlertsRepository
-      .createQueryBuilder()
-      .update(RateAlert)
-      .set({ isActive: false, triggeredAt: now })
-      .where('id = :id AND "isActive" = true', { id: alert.id })
-      .execute();
 
     await this.auditLogsService.logSystemEvent(
       AuditAction.RATE_ALERT_TRIGGERED,
@@ -353,6 +360,7 @@ export class RateAlertsService {
       isActive: alert.isActive,
       recurring: alert.recurring,
       triggeredAt: alert.triggeredAt,
+      notifiedAt: alert.notifiedAt ?? null,
       createdAt: alert.createdAt,
     };
   }

@@ -2,10 +2,11 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThanOrEqual } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import {
   MicroSavingsRule,
   MicroSavingsTriggerType,
@@ -17,6 +18,8 @@ import {
   CreateMicroSavingsRuleDto,
   UpdateMicroSavingsRuleDto,
 } from './dto/micro-savings.dto';
+import { SavingsVault } from '../../vaults/entities/savings-vault.entity';
+import { VaultStatus } from '../../vaults/enum/vault-status.enum';
 
 @Injectable()
 export class MicroSavingsService {
@@ -27,14 +30,33 @@ export class MicroSavingsService {
     private readonly ruleRepo: Repository<MicroSavingsRule>,
     @InjectRepository(MicroSavingsContribution)
     private readonly contributionRepo: Repository<MicroSavingsContribution>,
+    @InjectRepository(SavingsVault)
+    private readonly vaultRepo: Repository<SavingsVault>,
     private readonly vaultsService: VaultsService,
     private readonly usersService: UsersService,
+    private readonly dataSource: DataSource,
   ) {}
+
+  private startOfUtcDay(date = new Date()): Date {
+    return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 0, 0, 0, 0));
+  }
+
+  private async getOwnedActiveVault(userId: string, vaultId: string): Promise<SavingsVault> {
+    const vault = await this.vaultRepo.findOne({ where: { id: vaultId } });
+    if (!vault || vault.userId !== userId) {
+      throw new NotFoundException('Target vault not found');
+    }
+    if (vault.status !== VaultStatus.ACTIVE) {
+      throw new BadRequestException('Target vault is not active');
+    }
+    return vault;
+  }
 
   async createRule(
     userId: string,
     dto: CreateMicroSavingsRuleDto,
   ): Promise<MicroSavingsRule> {
+    await this.getOwnedActiveVault(userId, dto.targetVaultId);
     const rule = this.ruleRepo.create({
       userId,
       targetVaultId: dto.targetVaultId,
@@ -54,8 +76,7 @@ export class MicroSavingsService {
       where: { userId, isActive: true },
       order: { createdAt: 'DESC' },
     });
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = this.startOfUtcDay();
 
     return Promise.all(
       rules.map(async (rule) => {
@@ -80,7 +101,10 @@ export class MicroSavingsService {
   ): Promise<MicroSavingsRule> {
     const rule = await this.ruleRepo.findOne({ where: { id: ruleId, userId } });
     if (!rule) throw new NotFoundException('Micro-savings rule not found');
-    if (dto.targetVaultId) rule.targetVaultId = dto.targetVaultId;
+    if (dto.targetVaultId) {
+      await this.getOwnedActiveVault(userId, dto.targetVaultId);
+      rule.targetVaultId = dto.targetVaultId;
+    }
     if (dto.saveAmount !== undefined)
       rule.saveAmount = dto.saveAmount.toString();
     if (dto.perTransactionConfig !== undefined)
@@ -104,18 +128,20 @@ export class MicroSavingsService {
     page = 1,
     limit = 50,
   ): Promise<{ contributions: MicroSavingsContribution[]; total: number }> {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    const safeLimitRaw = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+    const safeLimit = Math.min(safeLimitRaw, 100);
     const [contributions, total] = await this.contributionRepo.findAndCount({
       where: { userId },
       order: { createdAt: 'DESC' },
-      skip: (page - 1) * limit,
-      take: limit,
+      skip: (safePage - 1) * safeLimit,
+      take: safeLimit,
     });
     return { contributions, total };
   }
 
   async getTodayContributionTotal(ruleId: string): Promise<number> {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = this.startOfUtcDay();
     const result = await this.contributionRepo
       .createQueryBuilder('c')
       .select('COALESCE(SUM(c.amount), 0)', 'total')
@@ -141,6 +167,10 @@ export class MicroSavingsService {
 
     for (const rule of rules) {
       try {
+        const vault = await this.vaultRepo.findOne({ where: { id: rule.targetVaultId } });
+        if (!vault || vault.userId !== userId || vault.status !== VaultStatus.ACTIVE) continue;
+        if (vault.currency.toUpperCase() !== (currency || '').toUpperCase()) continue;
+
         const cfg = rule.perTransactionConfig ?? {};
         if (
           cfg.minTransactionAmount &&
@@ -150,22 +180,11 @@ export class MicroSavingsService {
 
         let saveAmount = parseFloat(rule.saveAmount);
         if (cfg.savePercent && cfg.savePercent > 0) {
-          saveAmount = transactionAmount * (cfg.savePercent / 100);
+          const pct = Math.min(cfg.savePercent, 100);
+          saveAmount = transactionAmount * (pct / 100);
         }
 
-        const dailyCap = parseFloat(rule.maxDailyContribution);
-        const todayTotal = await this.getTodayContributionTotal(rule.id);
-        const remaining = dailyCap - todayTotal;
-        if (remaining <= 0) continue;
-        saveAmount = Math.min(saveAmount, remaining);
-        if (saveAmount <= 0) continue;
-
-        await this.depositToVault(
-          rule,
-          saveAmount,
-          'PER_TRANSACTION',
-          transactionId,
-        );
+        await this.applyContribution(rule, saveAmount, 'PER_TRANSACTION', transactionId, null);
       } catch (err) {
         this.logger.error(
           `Per-transaction micro-savings failed for rule ${rule.id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -193,6 +212,10 @@ export class MicroSavingsService {
 
     for (const rule of rules) {
       try {
+        const vault = await this.vaultRepo.findOne({ where: { id: rule.targetVaultId } });
+        if (!vault || vault.userId !== userId || vault.status !== VaultStatus.ACTIVE) continue;
+        if (vault.currency.toUpperCase() !== (currency || '').toUpperCase()) continue;
+
         const cfg = rule.balanceThresholdConfig ?? {};
         const threshold = cfg.thresholdAmount ?? 0;
         if (balance <= threshold) continue;
@@ -204,13 +227,7 @@ export class MicroSavingsService {
           saveAmount = parseFloat(rule.saveAmount);
         }
 
-        const dailyCap = parseFloat(rule.maxDailyContribution);
-        const todayTotal = await this.getTodayContributionTotal(rule.id);
-        const remaining = dailyCap - todayTotal;
-        saveAmount = Math.min(saveAmount, remaining);
-        if (saveAmount <= 0) continue;
-
-        await this.depositToVault(rule, saveAmount, 'BALANCE_THRESHOLD', null);
+        await this.applyContribution(rule, saveAmount, 'BALANCE_THRESHOLD', null, null);
       } catch (err) {
         this.logger.error(
           `Balance-threshold micro-savings failed for rule ${rule.id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -223,56 +240,61 @@ export class MicroSavingsService {
     userId: string,
     spendingGoalId: string,
   ): Promise<void> {
-    const rules = await this.ruleRepo.find({
-      where: {
-        userId,
-        isActive: true,
-        triggerType: MicroSavingsTriggerType.SPENDING_GOAL_HIT,
-      },
-    });
-
-    for (const rule of rules) {
-      try {
-        const saveAmount = parseFloat(rule.saveAmount);
-        const dailyCap = parseFloat(rule.maxDailyContribution);
-        const todayTotal = await this.getTodayContributionTotal(rule.id);
-        const remaining = dailyCap - todayTotal;
-        const amount = Math.min(saveAmount, remaining);
-        if (amount <= 0) continue;
-
-        await this.depositToVault(
-          rule,
-          amount,
-          'SPENDING_GOAL_HIT',
-          null,
-          spendingGoalId,
-        );
-      } catch (err) {
-        this.logger.error(
-          `Spending-goal-hit micro-savings failed for rule ${rule.id}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    // SPENDING_GOAL_HIT is intentionally not accepted as a creatable trigger.
+    // This method is kept as a no-op to avoid dead-trigger side effects.
+    this.logger.debug(
+      `Ignoring SPENDING_GOAL_HIT evaluation for user ${userId}, goal ${spendingGoalId}`,
+    );
   }
 
-  private async depositToVault(
+  private async applyContribution(
     rule: MicroSavingsRule,
-    amount: number,
+    requestedAmount: number,
     triggerType: string,
     sourceTransactionId: string | null,
-    sourceSpendingGoalId?: string | null,
+    sourceSpendingGoalId: string | null,
   ): Promise<void> {
-    await this.vaultsService.deposit(rule.userId, rule.targetVaultId, amount);
+    await this.dataSource.transaction(async (manager) => {
+      const lockedRule = await manager.findOne(MicroSavingsRule, {
+        where: { id: rule.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedRule || !lockedRule.isActive || lockedRule.userId !== rule.userId) {
+        return;
+      }
 
-    const contribution = this.contributionRepo.create({
-      ruleId: rule.id,
-      userId: rule.userId,
-      vaultId: rule.targetVaultId,
-      amount: amount.toString(),
-      triggerType,
-      sourceTransactionId: sourceTransactionId ?? null,
-      sourceSpendingGoalId: sourceSpendingGoalId ?? null,
+      const today = this.startOfUtcDay();
+      const todayTotalRaw = await manager
+        .createQueryBuilder(MicroSavingsContribution, 'c')
+        .select('COALESCE(SUM(c.amount), 0)', 'total')
+        .where('c.ruleId = :ruleId', { ruleId: lockedRule.id })
+        .andWhere('c.createdAt >= :today', { today })
+        .getRawOne<{ total: string }>();
+      const todayTotal = parseFloat(todayTotalRaw?.total ?? '0');
+      const dailyCap = parseFloat(lockedRule.maxDailyContribution);
+      const remaining = dailyCap - todayTotal;
+      const amount = Math.min(requestedAmount, remaining);
+      if (amount <= 0) return;
+
+      if (sourceTransactionId) {
+        const existing = await manager.findOne(MicroSavingsContribution, {
+          where: { ruleId: lockedRule.id, sourceTransactionId },
+        });
+        if (existing) return;
+      }
+
+      await this.vaultsService.deposit(lockedRule.userId, lockedRule.targetVaultId, amount);
+
+      const contribution = manager.create(MicroSavingsContribution, {
+        ruleId: lockedRule.id,
+        userId: lockedRule.userId,
+        vaultId: lockedRule.targetVaultId,
+        amount: amount.toString(),
+        triggerType,
+        sourceTransactionId: sourceTransactionId ?? null,
+        sourceSpendingGoalId: sourceSpendingGoalId ?? null,
+      });
+      await manager.save(MicroSavingsContribution, contribution);
     });
-    await this.contributionRepo.save(contribution);
   }
 }

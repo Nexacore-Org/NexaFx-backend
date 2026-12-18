@@ -549,27 +549,26 @@ export class KycService {
 
       return { kyc, user, notificationPayload };
     }).then(async ({ kyc, user, notificationPayload }) => {
-      if (user.fcmTokens && user.fcmTokens.length > 0) {
-        this.firebaseService
-          .sendToTokens(
-            user.fcmTokens,
-            'KYC Approved',
-            `Your identity verification for ${kyc.targetTier} tier has been approved.`,
-            { entity: 'KYC', kycStatus: 'approved' },
-            {
-              notificationId: notificationPayload.id ?? '',
-              type: 'KYC_APPROVED',
-              deepLink: 'nexafx://kyc/status',
-              actionType: 'KYC_APPROVED',
-              resourceId: kyc.id,
-              resourceType: 'kyc',
-              timestamp: new Date().toISOString(),
-            },
-          )
-          .catch((err: Error) =>
-            this.logger.error(`Failed to send KYC FCM: ${err.message}`),
-          );
-      }
+      // Route through NotificationsService so pushEnabled preference is honoured
+      // and the push is not duplicated (the in-transaction Notification row is
+      // the persisted record; dispatch only sends the FCM push + email).
+      this.notificationsService
+        .dispatch(
+          user.id,
+          NotificationType.KYC_APPROVED,
+          'KYC Approved',
+          `Your identity verification for ${kyc.targetTier} tier has been approved.`,
+          {
+            relatedId: kyc.id,
+            entity: 'KYC',
+            kycStatus: 'approved',
+            tier: kyc.targetTier,
+            notificationId: notificationPayload.id ?? '',
+          },
+        )
+        .catch((err: Error) =>
+          this.logger.error(`Failed to dispatch KYC approved notification: ${err.message}`),
+        );
 
       this.webhookService
         .dispatch('kyc.approved', kyc, user.id)
@@ -655,27 +654,28 @@ export class KycService {
 
       return { kyc, user, notificationPayload, newStatus, reason };
     }).then(async ({ kyc, user, notificationPayload, newStatus, reason }) => {
-      if (user.fcmTokens && user.fcmTokens.length > 0) {
-        this.firebaseService
-          .sendToTokens(
-            user.fcmTokens,
-            notificationPayload.title,
-            notificationPayload.body,
-            { entity: 'KYC', kycStatus: newStatus.toLowerCase() },
-            {
-              notificationId: notificationPayload.id ?? '',
-              type: 'KYC_REJECTED',
-              deepLink: 'nexafx://kyc/status',
-              actionType: 'KYC_REJECTED',
-              resourceId: kyc.id,
-              resourceType: 'kyc',
-              timestamp: new Date().toISOString(),
-            },
-          )
-          .catch((err: Error) =>
-            this.logger.error(`Failed to send KYC FCM: ${err.message}`),
-          );
-      }
+      // Route through NotificationsService so pushEnabled preference is honoured.
+      const kycNotifType =
+        newStatus === KycStatus.RESUBMISSION_REQUIRED
+          ? NotificationType.KYC_REJECTED
+          : NotificationType.KYC_REJECTED;
+      this.notificationsService
+        .dispatch(
+          user.id,
+          kycNotifType,
+          notificationPayload.title,
+          notificationPayload.body,
+          {
+            relatedId: kyc.id,
+            entity: 'KYC',
+            kycStatus: newStatus.toLowerCase(),
+            reason,
+            notificationId: notificationPayload.id ?? '',
+          },
+        )
+        .catch((err: Error) =>
+          this.logger.error(`Failed to dispatch KYC rejected notification: ${err.message}`),
+        );
 
       const webhookEvent =
         newStatus === KycStatus.RESUBMISSION_REQUIRED

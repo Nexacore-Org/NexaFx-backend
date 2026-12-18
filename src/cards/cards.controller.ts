@@ -1,15 +1,16 @@
 import {
-  Controller,
-  Post,
-  Get,
-  Patch,
-  Delete,
-  Param,
   Body,
-  UseGuards,
+  Controller,
+  Delete,
+  Get,
+  Headers,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
   Request,
   RawBodyRequest,
-  Headers,
+  UseGuards,
 } from '@nestjs/common';
 import { CardsService } from './cards.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -44,7 +45,7 @@ export class CardsController {
   @UseGuards(JwtAuthGuard)
   async revealCard(
     @Request() req,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ): Promise<{ ephemeralKey: string }> {
     return this.cardsService.revealCard(id, req.user.userId);
   }
@@ -53,7 +54,7 @@ export class CardsController {
   @UseGuards(JwtAuthGuard)
   async freezeCard(
     @Request() req,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ): Promise<CardResponseDto> {
     const card = await this.cardsService.freezeCard(id, req.user.userId);
     return plainToClass(CardResponseDto, card);
@@ -63,7 +64,7 @@ export class CardsController {
   @UseGuards(JwtAuthGuard)
   async unfreezeCard(
     @Request() req,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ): Promise<CardResponseDto> {
     const card = await this.cardsService.unfreezeCard(id, req.user.userId);
     return plainToClass(CardResponseDto, card);
@@ -71,7 +72,10 @@ export class CardsController {
 
   @Delete(':id')
   @UseGuards(JwtAuthGuard)
-  async cancelCard(@Request() req, @Param('id') id: string): Promise<void> {
+  async cancelCard(
+    @Request() req,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<void> {
     await this.cardsService.cancelCard(id, req.user.userId);
   }
 
@@ -79,7 +83,7 @@ export class CardsController {
   @UseGuards(JwtAuthGuard)
   async updateCardControls(
     @Request() req,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCardControlsDto,
   ): Promise<CardResponseDto> {
     const card = await this.cardsService.updateCardControls(
@@ -92,7 +96,10 @@ export class CardsController {
 
   @Get(':id/transactions')
   @UseGuards(JwtAuthGuard)
-  async getCardTransactions(@Request() req, @Param('id') id: string) {
+  async getCardTransactions(
+    @Request() req,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.cardsService.getCardTransactions(id, req.user.userId);
   }
 

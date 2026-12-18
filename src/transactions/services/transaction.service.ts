@@ -2220,40 +2220,42 @@ export class TransactionsService {
     failureReason?: string,
   ): Promise<void> {
     try {
-      const user = await this.usersService.findById(userId);
-      if (!user || !user.fcmTokens || user.fcmTokens.length === 0) return;
-
       const actionText =
         transaction.type === TransactionType.DEPOSIT ? 'Deposit' : 'Withdrawal';
       let title = '';
       let body = '';
+      let notifType: NotificationType;
 
       if (status === 'SUCCESS') {
         title = `${actionText} Successful`;
         body = `Your ${transaction.type.toLowerCase()} of ${transaction.amount} ${transaction.currency} was successful.`;
+        notifType =
+          transaction.type === TransactionType.DEPOSIT
+            ? NotificationType.DEPOSIT_CONFIRMED
+            : NotificationType.WITHDRAWAL_PROCESSED;
       } else if (status === 'FAILED') {
         title = `${actionText} Failed`;
         body = `Your ${transaction.type.toLowerCase()} of ${transaction.amount} ${transaction.currency} failed.`;
         if (failureReason) {
           body += ` Reason: ${failureReason}`;
         }
+        notifType = NotificationType.TRANSACTION_FAILED;
       } else {
         return;
       }
 
-      await this.firebaseService.sendToTokens(
-        user.fcmTokens,
+      // Route through NotificationsService so pushEnabled preference is
+      // honoured and the push is never duplicated.
+      await this.notificationsService.dispatch(
+        userId,
+        notifType,
         title,
         body,
-        { transactionId: transaction.id, type: transaction.type },
         {
-          notificationId: transaction.id,
-          type: transaction.type,
-          deepLink: `nexafx://transactions/${transaction.id}`,
-          actionType: transaction.type,
+          transactionId: transaction.id,
           resourceId: transaction.id,
           resourceType: 'transaction',
-          timestamp: new Date().toISOString(),
+          actionType: transaction.type,
         },
       );
     } catch (e) {

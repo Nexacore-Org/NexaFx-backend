@@ -18,6 +18,7 @@ export enum EscrowStatus {
   REFUNDED = 'REFUNDED',
   DISPUTED = 'DISPUTED',
   RESOLVED = 'RESOLVED',
+  CANCELLED = 'CANCELLED',
 }
 
 @Index(['senderId', 'recipientId'])
@@ -85,6 +86,9 @@ export class Escrow {
   @Column({ type: 'text', nullable: true })
   refundTxHash: string | null;
 
+  @Column({ type: 'text', nullable: true })
+  refundReason: string | null;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
 
@@ -93,6 +97,9 @@ export class Escrow {
 
   @Column({ type: 'timestamp with time zone', nullable: true })
   releasedAt: Date | null;
+
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  cancelledAt: Date | null;
 
   @UpdateDateColumn({ type: 'timestamp with time zone' })
   updatedAt: Date;

@@ -11,16 +11,19 @@ import { NotificationPreferenceService } from './services/notification-preferenc
 import { NotificationPreferenceController } from './controllers/notification-preference.controller';
 import { User } from '../users/user.entity';
 import { MailModule } from '../modules/mail/mail.module';
+import { UsersModule } from '../users/users.module';
+import { resolveJwtSecret } from '../common/helpers/jwt-secret';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([Notification, NotificationPreference, User]),
     MailModule,
+    UsersModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET'),
+        secret: resolveJwtSecret(configService),
       }),
     }),
   ],

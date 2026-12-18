@@ -284,8 +284,10 @@ export class WebhookService {
 
   /**
    * Rotates the signing secret for an endpoint. The new secret is returned
-   * exactly once; the previous secret is retained (hashed) so in-flight
-   * consumers can still verify deliveries during the grace window.
+   * exactly once; the previous secret is kept for a configurable grace window
+   * (default 24 h) so in-flight consumers can still verify deliveries.
+   * The plain-text previous secret is never returned by the list/update
+   * endpoints — only `previousSecretExpiresAt` is exposed.
    */
   async rotateSecret(
     userId: string,
@@ -300,9 +302,12 @@ export class WebhookService {
       throw new NotFoundException('Webhook endpoint not found');
     }
 
+    const graceWindowHours = 24;
+    const expiresAt = new Date(Date.now() + graceWindowHours * 60 * 60 * 1000);
+
     const secret = crypto.randomBytes(32).toString('hex');
     endpoint.previousSecret = endpoint.secret;
-    endpoint.secretRotatedAt = new Date();
+    endpoint.previousSecretExpiresAt = expiresAt;
     endpoint.secret = secret;
 
     await this.endpointRepo.save(endpoint);
@@ -319,6 +324,22 @@ export class WebhookService {
     const endpoints = await this.endpointRepo.find({
       where: { userId, isActive: true },
     });
+
+    const now = new Date();
+
+    // Clear any expired previous secrets on read to avoid stale secrets
+    // lingering in the database beyond the grace window.
+    for (const ep of endpoints) {
+      if (
+        ep.previousSecret !== null &&
+        ep.previousSecretExpiresAt !== null &&
+        ep.previousSecretExpiresAt <= now
+      ) {
+        ep.previousSecret = null;
+        ep.previousSecretExpiresAt = null;
+        await this.endpointRepo.save(ep);
+      }
+    }
 
     const eventId = crypto.randomUUID();
     const timestamp = new Date().toISOString();

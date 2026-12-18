@@ -17,6 +17,9 @@ export class OfacProvider implements WatchlistProvider {
   private readonly logger = new Logger(OfacProvider.name);
   private readonly SDN_CSV_URL =
     'https://www.treasury.gov/ofac/downloads/sdn.csv';
+  private readonly ALT_CSV_URL =
+    'https://www.treasury.gov/ofac/downloads/alt.csv';
+  private readonly MIN_SDN_ENTRIES = 1000;
 
   constructor(
     private readonly httpService: HttpService,
@@ -37,11 +40,22 @@ export class OfacProvider implements WatchlistProvider {
 
     if (tokens.length === 0) return { matches: [], failed: false };
 
-    const entries = await this.ofacRepo
-      .createQueryBuilder('e')
-      .where('e."normalizedName" ILIKE :pattern', {
-        pattern: `%${tokens[0]}%`,
-      })
+    const qb = this.ofacRepo.createQueryBuilder('e');
+    const tokenClauses: string[] = [];
+    const params: Record<string, string> = { fullQuery: normalizedQuery };
+
+    tokens.forEach((token, idx) => {
+      const key = `pattern${idx}`;
+      params[key] = `%${token}%`;
+      tokenClauses.push(
+        `(e."normalizedName" ILIKE :${key} OR array_to_string(e.aliases, ' ') ILIKE :${key})`,
+      );
+    });
+
+    const entries = await qb
+      .where(tokenClauses.join(' OR '), params)
+      .orderBy('similarity(e."normalizedName", :fullQuery)', 'DESC')
+      .addOrderBy('similarity(array_to_string(e.aliases, \' \'), :fullQuery)', 'DESC')
       .limit(200)
       .getMany();
 
@@ -51,7 +65,7 @@ export class OfacProvider implements WatchlistProvider {
       const score = this.fuzzyScore(
         normalizedQuery,
         entry.normalizedName,
-        entry.aliases,
+        entry.aliases ?? [],
       );
       if (score >= 30) {
         matches.push({
@@ -72,17 +86,19 @@ export class OfacProvider implements WatchlistProvider {
   }
 
   async syncFromTreasury(): Promise<number> {
-    this.logger.log('Starting OFAC SDN list sync from Treasury');
+    this.logger.log('Starting OFAC SDN & ALT list sync from Treasury');
 
-    let csv: string;
+    let sdnCsv: string;
+    let altCsv = '';
+
     try {
-      const response = await firstValueFrom(
+      const sdnResponse = await firstValueFrom(
         this.httpService.get<string>(this.SDN_CSV_URL, {
           responseType: 'text',
           timeout: 60000,
         }),
       );
-      csv = response.data;
+      sdnCsv = sdnResponse.data;
     } catch (error) {
       this.logger.error(
         `Failed to download OFAC SDN list: ${error instanceof Error ? error.message : String(error)}`,
@@ -90,17 +106,76 @@ export class OfacProvider implements WatchlistProvider {
       throw error;
     }
 
-    const entries = this.parseCsv(csv);
-    this.logger.log(`Parsed ${entries.length} OFAC entries`);
+    try {
+      const altResponse = await firstValueFrom(
+        this.httpService.get<string>(this.ALT_CSV_URL, {
+          responseType: 'text',
+          timeout: 60000,
+        }),
+      );
+      altCsv = altResponse.data;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to download OFAC ALT list (continuing without aliases): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
 
-    await this.ofacRepo.clear();
-    await this.ofacRepo.save(entries, { chunk: 500 });
+    const aliasesByEntNum = this.parseAltCsv(altCsv);
+    const entries = this.parseCsv(sdnCsv, aliasesByEntNum);
+    this.logger.log(
+      `Parsed ${entries.length} OFAC entries (${aliasesByEntNum.size} entities with aliases)`,
+    );
+
+    if (entries.length < this.MIN_SDN_ENTRIES) {
+      throw new Error(
+        `OFAC sync aborted: parsed only ${entries.length} entries (minimum required: ${this.MIN_SDN_ENTRIES})`,
+      );
+    }
+
+    await this.ofacRepo.manager.transaction(async (manager) => {
+      const txRepo = manager.getRepository(OfacEntry);
+      await txRepo.clear();
+      await txRepo.save(entries, { chunk: 500 });
+    });
 
     this.logger.log(`OFAC sync complete: ${entries.length} entries stored`);
     return entries.length;
   }
 
-  private parseCsv(csv: string): Partial<OfacEntry>[] {
+  private cleanField(raw: string | undefined): string | null {
+    const value = (raw ?? '').replace(/^"|"$/g, '').trim();
+    if (!value || value === '-0-') return null;
+    return value;
+  }
+
+  private parseAltCsv(csv: string): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    if (!csv) return map;
+
+    const lines = csv.split('\n').filter((l) => l.trim());
+    for (const line of lines) {
+      const cols = this.splitCsvLine(line);
+      if (cols.length < 4) continue;
+
+      const entNum = this.cleanField(cols[0]);
+      const altName = this.cleanField(cols[3]);
+      if (!entNum || !altName) continue;
+
+      const existing = map.get(entNum);
+      if (existing) {
+        if (!existing.includes(altName)) existing.push(altName);
+      } else {
+        map.set(entNum, [altName]);
+      }
+    }
+
+    return map;
+  }
+
+  private parseCsv(
+    csv: string,
+    aliasesByEntNum: Map<string, string[]> = new Map(),
+  ): Partial<OfacEntry>[] {
     const lines = csv.split('\n').filter((l) => l.trim());
     const entries: Partial<OfacEntry>[] = [];
 
@@ -108,17 +183,18 @@ export class OfacProvider implements WatchlistProvider {
       const cols = this.splitCsvLine(line);
       if (cols.length < 2) continue;
 
-      const sdnName = (cols[1] ?? '').replace(/^"|"$/g, '').trim();
+      const entNum = this.cleanField(cols[0]);
+      const sdnName = this.cleanField(cols[1]);
       if (!sdnName) continue;
 
       entries.push({
         sdnName,
         normalizedName: this.normalize(sdnName),
-        sdnType: (cols[2] ?? '').replace(/^"|"$/g, '').trim() || null,
-        program: (cols[3] ?? '').replace(/^"|"$/g, '').trim() || null,
-        title: (cols[4] ?? '').replace(/^"|"$/g, '').trim() || null,
-        remarks: (cols[11] ?? '').replace(/^"|"$/g, '').trim() || null,
-        aliases: [],
+        sdnType: this.cleanField(cols[2]),
+        program: this.cleanField(cols[3]),
+        title: this.cleanField(cols[4]),
+        remarks: this.cleanField(cols[11]),
+        aliases: entNum ? (aliasesByEntNum.get(entNum) ?? []) : [],
       });
     }
 
@@ -148,7 +224,7 @@ export class OfacProvider implements WatchlistProvider {
     return name
       .toLowerCase()
       .normalize('NFD')
-      .replace(/[̀-ͯ]/g, '')
+      .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();

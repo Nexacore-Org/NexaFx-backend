@@ -18,7 +18,6 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { ReferralStatsDto } from './dto/referral-stats.dto';
 import { ReferralItemDto } from './dto/referral-item.dto';
-import { FirebaseService } from '../firebase/firebase.service';
 import { WebhookService } from '../webhooks/services/webhook.service';
 import { UnifiedActivityFeedService } from '../unified-activity-feed/unified-activity-feed.service';
 import { ActivityFeedType } from '../unified-activity-feed/entities/activity-feed-item.entity';
@@ -36,7 +35,6 @@ export class ReferralsService {
     private readonly transactionsRepository: Repository<Transaction>,
     private readonly notificationsService: NotificationsService,
     private readonly configService: ConfigService,
-    private readonly firebaseService: FirebaseService,
     private readonly webhookService: WebhookService,
     private readonly activityFeedService: UnifiedActivityFeedService,
     private readonly dataSource: DataSource,
@@ -274,6 +272,8 @@ export class ReferralsService {
       );
 
     await this.notificationsService.dispatch(
+      referral.referrerId,
+      NotificationType.REFERRAL_REWARDED,
       saved.referrerId,
       NotificationType.TRANSACTION,
       'Referral Reward Earned',

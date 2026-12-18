@@ -108,17 +108,24 @@ describe('WebhookSchemaTransformer', () => {
   });
 
   describe('transaction.completed v1.0', () => {
-    it('preserves the historical entity-dump shape', () => {
+    it('preserves the historical scalar columns', () => {
       const { data } = WebhookSchemaTransformer.transform<
         Record<string, unknown>
       >('transaction.completed', RAW_TRANSACTION, '1.0');
 
-      expect(data).toEqual(RAW_TRANSACTION);
+      // v1 is a pass-through of scalar entity columns. Object-valued fields
+      // (like `metadata`) are dropped to avoid leaking nested entity data.
       expect(data.amount).toBe('150.00000000');
       expect(data.type).toBe('SWAP');
       expect(data.status).toBe('SUCCESS');
       expect(data.feeAmount).toBe('1.50000000');
       expect(data.txHash).toBe('hash-abc');
+      // id, userId, currency and other scalars are present
+      expect(data.id).toBe('tx-123');
+      expect(data.userId).toBe('user-1');
+      // Object-valued fields are stripped by the v1 builder to prevent leaking
+      // nested entities (this is intentional — v1 is a scalar-only dump).
+      expect(data).not.toHaveProperty('metadata');
     });
 
     it('does not alias the source object', () => {

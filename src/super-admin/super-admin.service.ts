@@ -608,14 +608,15 @@ export class SuperAdminService {
     }
 
     if (activeSuperAdmins.length <= 1) {
-    const superAdminCount = superAdmins.filter(
-      (user) => !user.isSuspended && !user.isDeleted,
-    ).length;
+      const superAdminCount = superAdmins.filter(
+        (user) => !user.isSuspended && !user.isDeleted,
+      ).length;
 
-    if (superAdminCount <= 1) {
-      throw new BadRequestException(
-        'Cannot demote the last active SUPER_ADMIN',
-      );
+      if (superAdminCount <= 1) {
+        throw new BadRequestException(
+          'Cannot demote the last active SUPER_ADMIN',
+        );
+      }
     }
   }
 
@@ -639,18 +640,10 @@ export class SuperAdminService {
 
   private sanitizeUser(
     user: User,
-  ): Omit<
-    User,
-    | 'password'
-    | 'walletSecretKeyEncrypted'
-    | 'twoFactorSecret'
-    | 'pendingTwoFactorSecret'
-  > {
-    return instanceToPlain(user);
-  ): Omit<User, 'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret'> {
+  ): Omit<User, 'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret' | 'pendingTwoFactorSecret'> {
     return instanceToPlain(user) as Omit<
       User,
-      'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret'
+      'password' | 'walletSecretKeyEncrypted' | 'twoFactorSecret' | 'pendingTwoFactorSecret'
     >;
   }
 }

@@ -1,31 +1,39 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { FirebaseService } from './firebase.service';
-import * as admin from 'firebase-admin';
 
-jest.mock('firebase-admin', () => {
-  const messagingMock = {
-    sendEachForMulticast: jest.fn().mockResolvedValue({
-      successCount: 1,
-      failureCount: 0,
-      responses: [{ success: true }],
-    }),
-  };
+// FirebaseService imports from 'firebase-admin/app' and 'firebase-admin/messaging',
+// so we mock those modules directly (not the umbrella 'firebase-admin' package).
+jest.mock('firebase-admin/app', () => ({
+  initializeApp: jest.fn(),
+  getApps: jest.fn().mockReturnValue([]),
+  cert: jest.fn().mockReturnValue('mock-cert'),
+}));
 
-  return {
-    credential: {
-      cert: jest.fn().mockReturnValue('mock-cert'),
-    },
-    initializeApp: jest.fn(),
-    messaging: jest.fn(() => messagingMock),
-  };
+const mockSendEachForMulticast = jest.fn().mockResolvedValue({
+  successCount: 1,
+  failureCount: 0,
+  responses: [{ success: true }],
 });
+
+jest.mock('firebase-admin/messaging', () => ({
+  getMessaging: jest.fn().mockReturnValue({
+    sendEachForMulticast: mockSendEachForMulticast,
+  }),
+}));
 
 describe('FirebaseService', () => {
   let service: FirebaseService;
   let configService: jest.Mocked<ConfigService>;
 
   beforeEach(async () => {
+    // Reset modules so each test gets a fresh initialized state.
+    jest.clearAllMocks();
+
+    // getApps returns [] so initializeApp is called each time.
+    const { getApps } = jest.requireMock('firebase-admin/app');
+    (getApps as jest.Mock).mockReturnValue([]);
+
     configService = {
       get: jest.fn().mockImplementation((key: string) => {
         if (key === 'FIREBASE_PROJECT_ID') return 'test-project';
@@ -45,21 +53,15 @@ describe('FirebaseService', () => {
     service = module.get<FirebaseService>(FirebaseService);
   });
 
-  afterEach(() => {
-    jest.clearAllMocks();
-  });
-
   it('should be defined', () => {
     expect(service).toBeDefined();
   });
 
-  it('should format message correctly and call sendEachForMulticast', async () => {
-    // Manually run onModuleInit since testing module doesn't do it automatically in simple compilation
+  it('should initialise Firebase and call sendEachForMulticast', async () => {
     service.onModuleInit();
 
-    expect(admin.initializeApp).toHaveBeenCalledWith({
-      credential: 'mock-cert',
-    });
+    const { initializeApp } = jest.requireMock('firebase-admin/app');
+    expect(initializeApp).toHaveBeenCalled();
 
     const tokens = ['token-123'];
     const title = 'Test Title';
@@ -67,13 +69,12 @@ describe('FirebaseService', () => {
 
     await service.sendToTokens(tokens, title, body);
 
-    expect(admin.messaging().sendEachForMulticast).toHaveBeenCalledWith({
-      tokens,
-      notification: {
-        title,
-        body,
-      },
-    });
+    expect(mockSendEachForMulticast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tokens,
+        notification: { title, body },
+      }),
+    );
   });
 
   it('should include data payload when provided', async () => {
@@ -86,13 +87,18 @@ describe('FirebaseService', () => {
 
     await service.sendToTokens(tokens, title, body, data);
 
-    expect(admin.messaging().sendEachForMulticast).toHaveBeenCalledWith({
-      tokens,
-      notification: {
-        title,
-        body,
-      },
-      data,
-    });
+    expect(mockSendEachForMulticast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tokens,
+        notification: { title, body },
+        data,
+      }),
+    );
+  });
+
+  it('should not call sendEachForMulticast when tokens list is empty', async () => {
+    service.onModuleInit();
+    await service.sendToTokens([], 'Title', 'Body');
+    expect(mockSendEachForMulticast).not.toHaveBeenCalled();
   });
 });

@@ -68,6 +68,7 @@ export class RateAlertsService {
       recurring: dto.recurring ?? false,
       isActive: true,
       triggeredAt: null,
+      notifiedAt: null,
     });
 
     const saved = await this.rateAlertsRepository.save(alert);
@@ -115,6 +116,9 @@ export class RateAlertsService {
 
     alert.isActive = true;
     alert.triggeredAt = null;
+    if ('notifiedAt' in alert) {
+      (alert as any).notifiedAt = null;
+    }
 
     const saved = await this.rateAlertsRepository.save(alert);
 
@@ -283,6 +287,7 @@ export class RateAlertsService {
       isActive: alert.isActive,
       recurring: alert.recurring,
       triggeredAt: alert.triggeredAt,
+      notifiedAt: alert.notifiedAt ?? null,
       createdAt: alert.createdAt,
     };
   }

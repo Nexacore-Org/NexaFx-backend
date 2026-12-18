@@ -731,4 +731,15 @@ export class UsersService {
     }
     await this.userRepository.save(user);
   }
+
+  async findActiveUsersForBroadcast(offset = 0, limit = 500): Promise<User[]> {
+    return this.userRepository
+      .createQueryBuilder('user')
+      .where('user.isActive = :isActive', { isActive: true })
+      .andWhere('user.isDeleted = :isDeleted', { isDeleted: false })
+      .orderBy('user.createdAt', 'ASC')
+      .skip(offset)
+      .take(limit)
+      .getMany();
+  }
 }

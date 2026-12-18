@@ -3,6 +3,7 @@ import { RatesGateway } from './rates.gateway';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { UsersService } from '../users/users.service';
 import { of, Subject } from 'rxjs';
 
 describe('RatesGateway', () => {
@@ -51,6 +52,10 @@ describe('RatesGateway', () => {
         {
           provide: ConfigService,
           useValue: { get: jest.fn() },
+        },
+        {
+          provide: UsersService,
+          useValue: { findById: jest.fn().mockResolvedValue({ id: 'user-1' }) },
         },
       ],
     }).compile();

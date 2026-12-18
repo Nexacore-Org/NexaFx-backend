@@ -70,30 +70,36 @@ export class VaultsService {
       );
     }
 
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
-    const currentUserBalance = parseFloat(
-      user.balances?.[vault.currency]?.toString() ?? '0',
-    );
-    if (currentUserBalance < amount) {
-      throw new BadRequestException(
-        `Insufficient balance in main wallet. Available: ${currentUserBalance} ${vault.currency}`,
-      );
-    }
-
     return this.dataSource.transaction(async (manager) => {
       const vaultRepo = manager.getRepository(SavingsVault);
       const txRepo = manager.getRepository(VaultTransaction);
+      const userRepo = manager.getRepository(User);
 
+      // Lock the vault row first, then lock the user row inside the same
+      // transaction so both reads are consistent with the writes that follow.
       const lockedVault = await vaultRepo.findOne({
         where: { id: vaultId },
         lock: { mode: 'pessimistic_write' },
       });
       if (!lockedVault) {
         throw new NotFoundException('Vault not found');
+      }
+
+      const lockedUser = await userRepo.findOne({
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('User not found');
+      }
+
+      const currentUserBalance = parseFloat(
+        lockedUser.balances?.[lockedVault.currency]?.toString() ?? '0',
+      );
+      if (currentUserBalance < amount) {
+        throw new BadRequestException(
+          `Insufficient balance in main wallet. Available: ${currentUserBalance} ${lockedVault.currency}`,
+        );
       }
 
       const balanceBefore = parseFloat(lockedVault.currentBalance);
@@ -112,11 +118,11 @@ export class VaultsService {
       });
       await txRepo.save(tx);
 
-      const newBalances = { ...user.balances };
+      // Build the updated balances from the freshly-locked user row so a
+      // concurrent credit to another currency is not lost.
+      const newBalances = { ...lockedUser.balances };
       newBalances[lockedVault.currency] = currentUserBalance - amount;
-      await manager.getRepository(User).update(userId, {
-        balances: newBalances,
-      });
+      await userRepo.update(userId, { balances: newBalances });
 
       const transactions = await txRepo.find({
         where: { vaultId: lockedVault.id },
@@ -137,17 +143,13 @@ export class VaultsService {
       throw new BadRequestException('Vault has already been withdrawn');
     }
 
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
     const now = new Date();
     const isEarly = now < vault.unlockAt;
 
     return this.dataSource.transaction(async (manager) => {
       const vaultRepo = manager.getRepository(SavingsVault);
       const txRepo = manager.getRepository(VaultTransaction);
+      const userRepo = manager.getRepository(User);
 
       const lockedVault = await vaultRepo.findOne({
         where: { id: vaultId },
@@ -162,6 +164,16 @@ export class VaultsService {
         lockedVault.status === VaultStatus.BROKEN
       ) {
         throw new BadRequestException('Vault has already been withdrawn');
+      }
+
+      // Lock the user row inside the transaction so the balance read is
+      // consistent with the write that follows (fixes the stale-read race).
+      const lockedUser = await userRepo.findOne({
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedUser) {
+        throw new NotFoundException('User not found');
       }
 
       const currentBalance = parseFloat(lockedVault.currentBalance);
@@ -223,14 +235,14 @@ export class VaultsService {
       lockedVault.closedAt = now;
       await vaultRepo.save(lockedVault);
 
-      const newBalances = { ...user.balances };
+      // Use the freshly-locked user balance so concurrent updates to other
+      // currencies are not overwritten.
+      const newBalances = { ...lockedUser.balances };
       const existingBalance = parseFloat(
         newBalances[lockedVault.currency]?.toString() ?? '0',
       );
       newBalances[lockedVault.currency] = existingBalance + totalAmount;
-      await manager.getRepository(User).update(userId, {
-        balances: newBalances,
-      });
+      await userRepo.update(userId, { balances: newBalances });
 
       const existingTxs = await txRepo.find({
         where: { vaultId: lockedVault.id },
@@ -503,6 +515,8 @@ export class VaultsService {
         if (!vault.autoDepositAmount) continue;
         const amount = parseFloat(vault.autoDepositAmount);
 
+        // Pre-check: load the user outside the transaction as a quick reject to
+        // avoid taking locks for obviously-insufficient balances.
         const user = await this.usersService.findById(vault.userId);
         if (!user) continue;
 
@@ -532,6 +546,7 @@ export class VaultsService {
         await this.dataSource.transaction(async (manager) => {
           const vaultRepo = manager.getRepository(SavingsVault);
           const txRepo = manager.getRepository(VaultTransaction);
+          const userRepo = manager.getRepository(User);
 
           const lockedVault = await vaultRepo.findOne({
             where: { id: vault.id },
@@ -563,11 +578,9 @@ export class VaultsService {
           });
           await txRepo.save(tx);
 
-          const newBalances = { ...user.balances };
-          newBalances[lockedVault.currency] = currentBalance - amount;
-          await manager.getRepository(User).update(lockedVault.userId, {
-            balances: newBalances,
-          });
+          const newBalances = { ...lockedUser.balances };
+          newBalances[lockedVault.currency] = freshBalance - amount;
+          await userRepo.update(lockedVault.userId, { balances: newBalances });
         });
 
         processedCount++;

@@ -21,6 +21,7 @@ import {
 } from './entities/audit-log-schedule.entity';
 import { AuditLog } from './entities/audit-log.entity';
 import { ConfigService } from '@nestjs/config';
+import { toCsvRow } from '../common/utils/csv.util';
 
 @Injectable()
 export class AuditLogsService {
@@ -121,14 +122,7 @@ export class AuditLogsService {
   getClientIp(request: any): string {
     if (!request) return '';
 
-    const xForwardedFor = request.headers?.['x-forwarded-for'];
-
-    if (Array.isArray(xForwardedFor)) {
-      return xForwardedFor[0] || '';
-    } else if (typeof xForwardedFor === 'string') {
-      return xForwardedFor.split(',')[0].trim() || '';
-    }
-
+    // X-Forwarded-For is honoured only via Express 'trust proxy' (req.ip).
     return request.ip || request.socket?.remoteAddress || '';
   }
 
@@ -428,15 +422,16 @@ export class AuditLogsService {
       'Timestamp,User ID,Action,Entity,Entity ID,IP Address,User Agent\n';
 
     for (const log of logs) {
-      const timestamp = format(new Date(log.createdAt), 'yyyy-MM-dd HH:mm:ss');
-      const userId = log.userId || '';
-      const action = log.action.replace(/"/g, '""'); // escape quotes
-      const entity = log.entity;
-      const entityId = log.entityId || '';
-      const ip = log.ipAddress || '';
-      const userAgent = (log.userAgent || '').replace(/"/g, '""');
-
-      csv += `"${timestamp}","${userId}","${action}","${entity}","${entityId}","${ip}","${userAgent}"\n`;
+      csv +=
+        toCsvRow([
+          format(new Date(log.createdAt), 'yyyy-MM-dd HH:mm:ss'),
+          log.userId,
+          log.action,
+          log.entity,
+          log.entityId,
+          log.ipAddress,
+          log.userAgent,
+        ]) + '\n';
     }
 
     return {

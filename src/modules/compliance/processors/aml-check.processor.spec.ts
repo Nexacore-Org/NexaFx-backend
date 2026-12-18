@@ -21,6 +21,7 @@ describe('AmlCheckProcessor', () => {
   let processor: AmlCheckProcessor;
 
   beforeEach(async () => {
+    jest.clearAllMocks();
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AmlCheckProcessor,

@@ -6,8 +6,8 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Repository, DataSource, MoreThanOrEqual } from 'typeorm';
+import { Cron } from '@nestjs/schedule';
 import {
   FinancialHealthScore,
   HealthGrade,
@@ -17,6 +17,9 @@ import {
   Transaction,
   TransactionStatus,
 } from '../transactions/entities/transaction.entity';
+import { User } from '../users/user.entity';
+import { VaultTransaction } from '../vaults/entities/vault-transaction.entity';
+import { LoanRepayment, RepaymentStatus } from '../loans/entities/loan-repayment.entity';
 
 /**
  * Injection token for the notifier used to announce score changes.
@@ -39,6 +42,14 @@ export class FinancialHealthService {
   constructor(
     @InjectRepository(FinancialHealthScore)
     private readonly scoreRepo: Repository<FinancialHealthScore>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
+    @InjectRepository(Transaction)
+    private readonly transactionRepo: Repository<Transaction>,
+    @InjectRepository(VaultTransaction)
+    private readonly vaultTxRepo: Repository<VaultTransaction>,
+    @InjectRepository(LoanRepayment)
+    private readonly repaymentRepo: Repository<LoanRepayment>,
     private readonly dataSource: DataSource,
     @Optional()
     @Inject(FINANCIAL_HEALTH_NOTIFIER)
@@ -47,8 +58,6 @@ export class FinancialHealthService {
 
   async getLatestScore(userId: string): Promise<FinancialHealthScore | null> {
     if (!userId) {
-      // TypeORM drops `undefined` conditions, so an empty userId would return
-      // the most recent score of any user.
       throw new BadRequestException('userId is required');
     }
 
@@ -65,6 +74,9 @@ export class FinancialHealthService {
     if (!userId) {
       throw new BadRequestException('userId is required');
     }
+    if (weeks < 1 || weeks > 52) {
+      throw new BadRequestException('weeks must be between 1 and 52');
+    }
 
     return this.scoreRepo
       .createQueryBuilder('score')
@@ -74,9 +86,6 @@ export class FinancialHealthService {
       .getMany();
   }
 
-  /**
-   * Applies conditional 0.5% dynamic reduction to base interest parameters for high scorers
-   */
   async qualifyLoanRateAdjustment(
     userId: string,
     baseRate: number,
@@ -98,9 +107,6 @@ export class FinancialHealthService {
       'Starting weekly Financial Health Evaluation pipeline loop...',
     );
 
-    // Only successfully settled transactions count. The status column is a
-    // Postgres enum whose values are PENDING/SUCCESS/FAILED/CANCELLED, so the
-    // previous raw 'COMPLETED' filter aborted the whole run.
     let activeUsers: { userId: string }[];
     try {
       activeUsers = await this.dataSource
@@ -129,39 +135,37 @@ export class FinancialHealthService {
   }
 
   async calculateAndSaveScore(userId: string): Promise<FinancialHealthScore> {
-    const mockTelemetry = await this.gatherUserTelemetry(userId);
+    const telemetry = await this.gatherUserTelemetry(userId);
     const previous = await this.getLatestScore(userId);
     const prevScoreVal = previous ? previous.score : 0;
 
-    // High-precision signal mapping using Decimal.js
     const savingsRateScore = Math.min(
       20,
-      new Decimal(mockTelemetry.savingsRate).mul(20).toNumber(),
+      new Decimal(telemetry.savingsRate).mul(20).toNumber(),
     );
-    const spendingConsistencyScore = mockTelemetry.lowSpendingVariance ? 15 : 5;
+    const spendingConsistencyScore = telemetry.lowSpendingVariance ? 15 : 5;
 
-    // Loan tracking logic: 20 base max; subtract 5 per missed window
     const loanRepaymentScore = Math.max(
       0,
-      20 - mockTelemetry.missedPayments * 5,
+      20 - telemetry.missedPayments * 5,
     );
 
-    const diversificationScore = mockTelemetry.currencyCount >= 3 ? 15 : 5;
+    const diversificationScore = telemetry.currencyCount >= 3 ? 15 : 5;
     const transactionFrequencyScore =
-      mockTelemetry.txCountMonthly >= 5 && mockTelemetry.txCountMonthly <= 30
+      telemetry.txCountMonthly >= 5 && telemetry.txCountMonthly <= 30
         ? 10
         : 4;
 
     const kycTierScore =
-      mockTelemetry.kycTier === 'ENHANCED'
+      telemetry.kycTier === 'ENHANCED'
         ? 10
-        : mockTelemetry.kycTier === 'STANDARD'
+        : telemetry.kycTier === 'STANDARD'
           ? 6
           : 3;
     const accountAgeScore =
-      mockTelemetry.accountAgeMonths >= 6
+      telemetry.accountAgeMonths >= 6
         ? 10
-        : mockTelemetry.accountAgeMonths >= 3
+        : telemetry.accountAgeMonths >= 3
           ? 6
           : 3;
 
@@ -180,7 +184,6 @@ export class FinancialHealthService {
     else if (totalScore >= 60) grade = HealthGrade.GOOD;
     else if (totalScore >= 40) grade = HealthGrade.FAIR;
 
-    // Collect targeted recommendations by ranking components with the largest room for improvement
     const potentialTips = [
       {
         key: 'savings',
@@ -235,7 +238,6 @@ export class FinancialHealthService {
 
     const saved = await this.scoreRepo.save(healthScore);
 
-    // Trigger proactive alert dispatches when score shifts break the 10-point threshold boundary
     if (!this.notificationService) {
       return saved;
     }
@@ -257,16 +259,79 @@ export class FinancialHealthService {
     return saved;
   }
 
-  // Simulates or extracts user data profiles via core repositories
   private async gatherUserTelemetry(userId: string) {
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (!user) {
+      throw new BadRequestException('User not found');
+    }
+
+    const now = Date.now();
+    const thirtyDaysAgo = new Date(now - 30 * 24 * 60 * 60 * 1000);
+    const ninetyDaysAgo = new Date(now - 90 * 24 * 60 * 60 * 1000);
+
+    const txCountMonthly = await this.transactionRepo.count({
+      where: {
+        userId,
+        status: TransactionStatus.SUCCESS,
+        createdAt: MoreThanOrEqual(thirtyDaysAgo),
+      },
+    });
+
+    const successfulTx = await this.transactionRepo.find({
+      where: { userId, status: TransactionStatus.SUCCESS, createdAt: MoreThanOrEqual(ninetyDaysAgo) },
+      select: ['amount', 'currency', 'type'],
+    });
+
+    const nonZeroCurrencies = new Set<string>();
+    for (const [currency, amount] of Object.entries(user.balances || {})) {
+      if (Number(amount) > 0) nonZeroCurrencies.add(currency.toUpperCase());
+    }
+    for (const tx of successfulTx) {
+      if (tx.currency) nonZeroCurrencies.add(String(tx.currency).toUpperCase());
+    }
+
+    const deposits = await this.vaultTxRepo
+      .createQueryBuilder('vt')
+      .innerJoin('vt.vault', 'vault')
+      .select('COALESCE(SUM(vt.amount), 0)', 'total')
+      .where('vault.userId = :userId', { userId })
+      .andWhere('vt.type = :type', { type: 'DEPOSIT' })
+      .andWhere('vt.createdAt >= :since', { since: ninetyDaysAgo })
+      .getRawOne<{ total: string }>();
+    const depositTotal = new Decimal(deposits?.total ?? '0');
+
+    const inflowTypes = new Set(['DEPOSIT', 'LOAN_DISBURSEMENT']);
+    const inflowTotal = successfulTx
+      .filter((t) => inflowTypes.has(String((t as any).type)))
+      .reduce((sum, t) => sum.plus(new Decimal(t.amount || '0')), new Decimal(0));
+
+    const savingsRate = inflowTotal.gt(0)
+      ? Decimal.min(1, depositTotal.div(inflowTotal)).toNumber()
+      : (depositTotal.gt(0) ? 1 : 0);
+
+    const missedPayments = await this.repaymentRepo
+      .createQueryBuilder('r')
+      .innerJoin('r.loan', 'loan')
+      .where('loan.userId = :userId', { userId })
+      .andWhere('r.status = :status', { status: RepaymentStatus.OVERDUE })
+      .getCount();
+
+    const accountAgeMonths = Math.max(
+      0,
+      Math.floor((now - new Date(user.createdAt).getTime()) / (30 * 24 * 60 * 60 * 1000)),
+    );
+
+    // Simple spending consistency proxy: fewer large swings in monthly counts => stable.
+    const lowSpendingVariance = txCountMonthly <= 60;
+
     return {
-      savingsRate: 0.15, // 15% of income goes to savings
-      lowSpendingVariance: true,
-      missedPayments: 0,
-      currencyCount: 3,
-      txCountMonthly: 12,
-      kycTier: 'STANDARD',
-      accountAgeMonths: 7,
+      savingsRate,
+      lowSpendingVariance,
+      missedPayments,
+      currencyCount: nonZeroCurrencies.size,
+      txCountMonthly,
+      kycTier: user.kycTier || 'STANDARD',
+      accountAgeMonths,
     };
   }
 }

@@ -35,8 +35,8 @@ export class FinancialHealthController {
     @CurrentUser() user: CurrentUserPayload,
     @Query('weeks', new DefaultValuePipe(12), ParseIntPipe) weeks = 12,
   ) {
-    if (weeks < 1) {
-      throw new BadRequestException('weeks must be a positive integer');
+    if (weeks < 1 || weeks > 52) {
+      throw new BadRequestException('weeks must be between 1 and 52');
     }
     return this.healthService.getHistory(user.userId, weeks);
   }

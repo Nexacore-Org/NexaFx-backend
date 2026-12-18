@@ -46,10 +46,13 @@ export async function scanBuffer(buffer: Buffer): Promise<void> {
     const socket = net.createConnection({ host, port });
     let response = '';
     let settled = false;
+    const timeoutMs = parseInt(process.env.CLAMAV_TIMEOUT_MS || '30000', 10);
+    socket.setTimeout(Number.isFinite(timeoutMs) ? timeoutMs : 30000);
 
     const settle = (reason: string): void => {
       if (settled) return;
       settled = true;
+      socket.destroy();
       if (isFailOpenAllowed()) {
         logger.error(`${reason} Allowing the file through (fail-open).`);
         resolve();
@@ -63,11 +66,21 @@ export async function scanBuffer(buffer: Buffer): Promise<void> {
     };
 
     socket.on('connect', () => {
-      socket.write('zINSTREAM\0');
-      socket.write(`${Buffer.byteLength(buffer)}\0`);
-      socket.write(buffer);
-      socket.write('\0');
-      socket.end();
+      try {
+        socket.write('zINSTREAM\0');
+        for (let offset = 0; offset < buffer.length; offset += 16 * 1024) {
+          const chunk = buffer.subarray(offset, offset + 16 * 1024);
+          const len = Buffer.alloc(4);
+          len.writeUInt32BE(chunk.length, 0);
+          socket.write(len);
+          socket.write(chunk);
+        }
+        // 4-byte zero terminator ends the INSTREAM payload.
+        socket.write(Buffer.alloc(4));
+        socket.end();
+      } catch (err) {
+        settle(`ClamAV scan write failed: ${(err as Error).message}`);
+      }
     });
 
     socket.on('data', (data) => {
@@ -75,21 +88,25 @@ export async function scanBuffer(buffer: Buffer): Promise<void> {
     });
 
     socket.on('end', () => {
-      socket.destroy();
       if (settled) return;
       settled = true;
+      socket.destroy();
+      const reply = response.trim();
 
-      if (response.includes('FOUND')) {
-        logger.warn(`Virus detected! ClamAV response: ${response.trim()}`);
+      if (reply.includes('FOUND')) {
+        logger.warn(`Virus detected! ClamAV response: ${reply}`);
         reject(new UnprocessableEntityException('File failed virus scan'));
         return;
       }
 
-      // Anything other than a clean reply is not a clean result. "ERROR"
-      // covers the size limit, a truncated stream and a daemon that gave up -
-      // all of which used to be treated as "no virus".
-      if (response.includes('ERROR')) {
-        logger.error(`ClamAV error reply: ${response.trim()}`);
+      if (reply === 'stream: OK') {
+        logger.log('ClamAV scan completed. File is clean.');
+        resolve();
+        return;
+      }
+
+      if (reply.includes('ERROR')) {
+        logger.error(`ClamAV error reply: ${reply}`);
         reject(
           new UnprocessableEntityException(
             'File could not be scanned and was rejected',
@@ -98,17 +115,15 @@ export async function scanBuffer(buffer: Buffer): Promise<void> {
         return;
       }
 
-      logger.log('ClamAV scan completed. File is clean.');
-      resolve();
+      // Empty/unknown replies (including dropped connections) are not clean.
+      settle(reply ? `ClamAV unexpected reply: ${reply}` : 'ClamAV returned an empty reply.');
     });
 
     socket.on('timeout', () => {
-      socket.destroy();
       settle('ClamAV scan request timed out.');
     });
 
     socket.on('error', (err) => {
-      socket.destroy();
       settle(`ClamAV scan connection error: ${err.message}`);
     });
   });

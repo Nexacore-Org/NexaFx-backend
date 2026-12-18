@@ -4,6 +4,7 @@ import {
   NotFoundException,
   ForbiddenException,
   Logger,
+  ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In } from 'typeorm';
@@ -73,6 +74,21 @@ export class LoansService {
       throw new ForbiddenException(
         'ENHANCED KYC verification is required to apply for a loan',
       );
+    }
+
+    const maxLoanAmount = Number(process.env.LOAN_MAX_AMOUNT || '10000');
+    if (dto.requestedAmount > maxLoanAmount) {
+      throw new BadRequestException(`Requested amount exceeds maximum loan amount of ${maxLoanAmount}`);
+    }
+
+    const existing = await this.loanRepo.findOne({
+      where: {
+        userId,
+        status: In([LoanStatus.PENDING, LoanStatus.ACTIVE, LoanStatus.DEFAULTED]),
+      },
+    });
+    if (existing) {
+      throw new ConflictException('User already has an active or pending loan');
     }
 
     const creditScore = await this.creditScoringService.score(userId);
@@ -147,10 +163,10 @@ export class LoansService {
     const user = await this.usersService.findById(userId);
     if (!user) throw new NotFoundException('User not found');
 
-    const balance = parseFloat((user.balances?.['XLM'] ?? 0).toString());
-    if (balance < dto.amount) {
+    const balance = new Decimal((user.balances?.['XLM'] ?? 0).toString());
+    if (balance.lt(dto.amount)) {
       throw new BadRequestException(
-        `Insufficient XLM balance. Available: ${balance}, required: ${dto.amount}`,
+        `Insufficient XLM balance. Available: ${balance.toFixed(8)}, required: ${dto.amount}`,
       );
     }
 
@@ -189,21 +205,22 @@ export class LoansService {
         throw new NotFoundException('User not found');
       }
 
-      const freshBalance = parseFloat(
+      const freshBalance = new Decimal(
         (lockedUser.balances?.['XLM'] ?? 0).toString(),
       );
-      if (freshBalance < dto.amount) {
+      const requestedAmount = new Decimal(dto.amount);
+      if (freshBalance.lt(requestedAmount)) {
         throw new BadRequestException(
-          `Insufficient XLM balance. Available: ${freshBalance}, required: ${dto.amount}`,
+          `Insufficient XLM balance. Available: ${freshBalance.toFixed(8)}, required: ${dto.amount}`,
         );
       }
 
-      let remainingPayment = dto.amount;
-      let amountApplied = 0;
+      let remainingPayment = new Decimal(dto.amount);
+      let amountApplied = new Decimal(0);
       let lastRepayment = lockedRepayments[0];
 
       for (const lockedRepayment of lockedRepayments) {
-        if (remainingPayment <= 0) break;
+        if (remainingPayment.lte(0)) break;
         if (
           lockedRepayment.status === RepaymentStatus.PAID ||
           lockedRepayment.status === RepaymentStatus.WAIVED
@@ -211,20 +228,18 @@ export class LoansService {
           continue;
         }
 
-        const totalDue = parseFloat(lockedRepayment.totalDue);
-        const paidAmount = parseFloat(lockedRepayment.paidAmount);
-        const remainingDue = totalDue - paidAmount;
-        if (remainingDue <= 0) continue;
+        const totalDue = new Decimal(lockedRepayment.totalDue);
+        const paidAmount = new Decimal(lockedRepayment.paidAmount);
+        const remainingDue = totalDue.minus(paidAmount);
+        if (remainingDue.lte(0)) continue;
 
-        const payAmount = Math.min(remainingPayment, remainingDue);
-        const newPaidAmount = paidAmount + payAmount;
+        const payAmount = Decimal.min(remainingPayment, remainingDue);
+        const newPaidAmount = paidAmount.plus(payAmount);
         const wasOverdue =
           lockedRepayment.status === RepaymentStatus.OVERDUE;
 
         lockedRepayment.paidAmount = newPaidAmount.toFixed(8);
-        lockedRepayment.status = new Decimal(newPaidAmount).gte(
-          new Decimal(totalDue),
-        )
+        lockedRepayment.status = newPaidAmount.gte(totalDue)
           ? RepaymentStatus.PAID
           : wasOverdue
             ? RepaymentStatus.OVERDUE
@@ -263,19 +278,19 @@ export class LoansService {
           }),
         ]);
 
-        remainingPayment -= payAmount;
-        amountApplied += payAmount;
+        remainingPayment = remainingPayment.minus(payAmount);
+        amountApplied = amountApplied.plus(payAmount);
         lastRepayment = lockedRepayment;
       }
 
-      if (amountApplied <= 0) {
+      if (amountApplied.lte(0)) {
         throw new BadRequestException('No outstanding repayments');
       }
 
       await queryRunner.manager.update('users', userId, {
         balances: {
           ...lockedUser.balances,
-          XLM: freshBalance - amountApplied,
+          XLM: freshBalance.minus(amountApplied).toNumber(),
         },
       });
 
@@ -308,7 +323,7 @@ export class LoansService {
       return {
         message: 'Repayment recorded successfully',
         repayment: lastRepayment,
-        amountApplied,
+        amountApplied: amountApplied.toNumber(),
       };
     } catch (err) {
       await queryRunner.rollbackTransaction();
@@ -345,6 +360,13 @@ export class LoansService {
     if (!loan) throw new NotFoundException('Loan not found');
     if (loan.status !== LoanStatus.PENDING) {
       throw new BadRequestException('Only PENDING loans can be approved');
+    }
+    const maxLoanAmount = Number(process.env.LOAN_MAX_AMOUNT || '10000');
+    if (dto.approvedAmount > Number(loan.requestedAmount)) {
+      throw new BadRequestException('approvedAmount cannot exceed requestedAmount');
+    }
+    if (dto.approvedAmount > maxLoanAmount) {
+      throw new BadRequestException(`approvedAmount exceeds maximum loan amount of ${maxLoanAmount}`);
     }
 
     const user = await this.usersService.findById(loan.userId);
@@ -389,12 +411,12 @@ export class LoansService {
         throw new NotFoundException('Loan applicant not found');
       }
 
-      const currentBalance = parseFloat(
+      const currentBalance = new Decimal(
         (lockedUser.balances?.['XLM'] ?? 0).toString(),
       );
-      const newBalance = currentBalance + dto.approvedAmount;
+      const newBalance = currentBalance.plus(dto.approvedAmount);
       await queryRunner.manager.update('users', loan.userId, {
-        balances: { ...lockedUser.balances, XLM: newBalance },
+        balances: { ...lockedUser.balances, XLM: newBalance.toNumber() },
       });
 
       // Create internal transaction record for disbursement
@@ -451,16 +473,21 @@ export class LoansService {
     loanId: string,
     dto: AdminRejectLoanDto,
   ): Promise<LoanApplication> {
-    const loan = await this.loanRepo.findOne({ where: { id: loanId } });
-    if (!loan) throw new NotFoundException('Loan not found');
-    if (loan.status !== LoanStatus.PENDING) {
-      throw new BadRequestException('Only PENDING loans can be rejected');
-    }
+    return this.dataSource.transaction(async (manager) => {
+      const loan = await manager.findOne(LoanApplication, {
+        where: { id: loanId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!loan) throw new NotFoundException('Loan not found');
+      if (loan.status !== LoanStatus.PENDING) {
+        throw new BadRequestException('Only PENDING loans can be rejected');
+      }
 
-    loan.status = LoanStatus.REJECTED;
-    loan.reviewedBy = adminId;
-    loan.rejectionReason = dto.reason ?? 'Application rejected by admin';
-    return this.loanRepo.save(loan);
+      loan.status = LoanStatus.REJECTED;
+      loan.reviewedBy = adminId;
+      loan.rejectionReason = dto.reason ?? 'Application rejected by admin';
+      return manager.save(LoanApplication, loan);
+    });
   }
 
   // ── Cron-called methods ────────────────────────────────────────────────────
@@ -616,30 +643,27 @@ export class LoansService {
       return;
     }
 
-    const user = await this.usersService.findById(loan.userId);
-    if (!user) return;
-
-    const balance = parseFloat((user.balances?.['XLM'] ?? 0).toString());
-    const amountDue =
-      parseFloat(repayment.totalDue) - parseFloat(repayment.paidAmount);
-
-    if (balance < amountDue) {
-      // Mark overdue on insufficient balance
-      repayment.status = RepaymentStatus.OVERDUE;
-      await this.repaymentRepo.save(repayment);
-      this.logger.warn(
-        `Repayment ${repayment.id} marked OVERDUE — insufficient balance`,
-      );
-      return;
-    }
-
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      // Lock the user row, then debit the fresh balance: the read above is
-      // stale when an auto-debit and a manual repayment overlap.
+      const lockedRepayment = await queryRunner.manager.findOne(LoanRepayment, {
+        where: { id: repayment.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedRepayment) {
+        await queryRunner.rollbackTransaction();
+        return;
+      }
+      if (
+        lockedRepayment.status === RepaymentStatus.PAID ||
+        lockedRepayment.status === RepaymentStatus.WAIVED
+      ) {
+        await queryRunner.rollbackTransaction();
+        return;
+      }
+
       const lockedUser = await queryRunner.manager.findOne(User, {
         where: { id: loan.userId },
         lock: { mode: 'pessimistic_write' },
@@ -649,25 +673,32 @@ export class LoansService {
         return;
       }
 
-      const freshBalance = parseFloat(
+      const amountDue = new Decimal(lockedRepayment.totalDue).minus(
+        lockedRepayment.paidAmount,
+      );
+      if (amountDue.lte(0)) {
+        await queryRunner.rollbackTransaction();
+        return;
+      }
+
+      const freshBalance = new Decimal(
         (lockedUser.balances?.['XLM'] ?? 0).toString(),
       );
-      if (freshBalance < amountDue) {
-        await queryRunner.rollbackTransaction();
-        repayment.status = RepaymentStatus.OVERDUE;
-        await this.repaymentRepo.save(repayment);
+      if (freshBalance.lt(amountDue)) {
+        lockedRepayment.status = RepaymentStatus.OVERDUE;
+        await queryRunner.manager.save(LoanRepayment, lockedRepayment);
+        await queryRunner.commitTransaction();
         this.logger.warn(
           `Repayment ${repayment.id} marked OVERDUE — insufficient balance`,
         );
         return;
       }
 
-      const newBalance = freshBalance - amountDue;
+      const newBalance = freshBalance.minus(amountDue);
       await queryRunner.manager.update('users', loan.userId, {
-        balances: { ...lockedUser.balances, XLM: newBalance },
+        balances: { ...lockedUser.balances, XLM: newBalance.toNumber() },
       });
 
-      // Transaction record
       const tx = queryRunner.manager.create(Transaction, {
         userId: loan.userId,
         type: TransactionType.LOAN_REPAYMENT,
@@ -678,7 +709,6 @@ export class LoansService {
       });
       const savedTx = await queryRunner.manager.save(Transaction, tx);
 
-      // Ledger entries
       await queryRunner.manager.save(LedgerEntry, [
         queryRunner.manager.create(LedgerEntry, {
           transactionId: savedTx.id,
@@ -696,12 +726,11 @@ export class LoansService {
         }),
       ]);
 
-      repayment.paidAmount = repayment.totalDue;
-      repayment.status = RepaymentStatus.PAID;
-      repayment.paidAt = new Date();
-      await queryRunner.manager.save(LoanRepayment, repayment);
+      lockedRepayment.paidAmount = new Decimal(lockedRepayment.totalDue).toFixed(8);
+      lockedRepayment.status = RepaymentStatus.PAID;
+      lockedRepayment.paidAt = new Date();
+      await queryRunner.manager.save(LoanRepayment, lockedRepayment);
 
-      // Check if all repayments done
       const allRepayments = await queryRunner.manager.find(LoanRepayment, {
         where: { loanId: loan.id },
       });

@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Referral, ReferralStatus } from './entities/referral.entity';
 import { User } from '../users/user.entity';
 import {
@@ -37,6 +37,7 @@ export class ReferralsService {
     private readonly configService: ConfigService,
     private readonly webhookService: WebhookService,
     private readonly activityFeedService: UnifiedActivityFeedService,
+    private readonly dataSource: DataSource,
   ) {}
 
   async createPendingReferral(
@@ -81,42 +82,61 @@ export class ReferralsService {
       (referral) => referral.status === ReferralStatus.PENDING,
     ).length;
 
-    const totalEarned = referrals
+    const totalEarnedByCurrency = referrals
       .filter((referral) => referral.status === ReferralStatus.REWARDED)
-      .reduce(
-        (sum, referral) => sum + parseFloat(referral.rewardAmount ?? '0'),
-        0,
-      );
+      .reduce((acc, referral) => {
+        const currency = referral.rewardCurrency || 'USD';
+        const amount = parseFloat(referral.rewardAmount ?? '0');
+        acc[currency] = (acc[currency] ?? 0) + amount;
+        return acc;
+      }, {} as Record<string, number>);
 
     return {
       referralCode: user.referralCode,
       referralCount: referrals.length,
       pendingRewards,
-      totalEarned,
-    };
+      totalEarned: totalEarnedByCurrency,
+    } as unknown as ReferralStatsDto;
   }
 
-  async getUserReferrals(userId: string): Promise<ReferralItemDto[]> {
+  private maskEmail(email?: string | null): string {
+    if (!email) return '***';
+    const [local, domain] = email.split('@');
+    if (!domain) return '***';
+    const maskedLocal = local ? `${local[0]}***` : '***';
+    const domainParts = domain.split('.');
+    const domainName = domainParts[0] || '';
+    const tld = domainParts.slice(1).join('.') || '';
+    const maskedDomain = `${domainName[0] || '*'}***${tld ? `.${tld}` : ''}`;
+    return `${maskedLocal}@${maskedDomain}`;
+  }
+
+  async getUserReferrals(
+    userId: string,
+    page = 1,
+    limit = 20,
+  ): Promise<ReferralItemDto[]> {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    const safeLimitRaw = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 20;
+    const safeLimit = Math.min(safeLimitRaw, 100);
+    if (safeLimitRaw > 100) {
+      throw new BadRequestException('limit must not exceed 100');
+    }
+
     const referrals = await this.referralsRepository.find({
       where: { referrerId: userId },
       relations: ['referee'],
       order: { createdAt: 'DESC' },
+      skip: (safePage - 1) * safeLimit,
+      take: safeLimit,
     });
 
     return referrals.map((referral) => ({
       id: referral.id,
+      maskedEmail: this.maskEmail(referral.referee?.email),
+      firstName: referral.referee?.firstName ?? '',
       status: referral.status,
-      rewardAmount: referral.rewardAmount,
-      rewardCurrency: referral.rewardCurrency,
-      rewardedAt: referral.rewardedAt,
       createdAt: referral.createdAt,
-      referee: {
-        id: referral.referee.id,
-        email: referral.referee.email,
-        firstName: referral.referee.firstName,
-        lastName: referral.referee.lastName,
-        createdAt: referral.referee.createdAt,
-      },
     }));
   }
 
@@ -155,8 +175,8 @@ export class ReferralsService {
       .createQueryBuilder('transaction')
       .where('transaction.userId = :userId', { userId: refereeId })
       .andWhere('transaction.type = :type', { type: TransactionType.DEPOSIT })
-      .andWhere('transaction.status IN (:...statuses)', {
-        statuses: [TransactionStatus.PENDING, TransactionStatus.SUCCESS],
+      .andWhere('transaction.status = :status', {
+        status: TransactionStatus.SUCCESS,
       })
       .andWhere('transaction.txHash IS NOT NULL')
       .andWhere("transaction.txHash <> ''")
@@ -171,16 +191,78 @@ export class ReferralsService {
     const rewardCurrency =
       this.configService.get<string>('REFERRAL_REWARD_CURRENCY') || 'USD';
 
-    referral.status = ReferralStatus.REWARDED;
-    referral.rewardAmount = rewardAmount;
-    referral.rewardCurrency = rewardCurrency;
-    referral.rewardedAt = new Date();
+    const rewarded = await this.dataSource.transaction(async (manager) => {
+      const lockedReferral = await manager.findOne(Referral, {
+        where: { id: referral.id },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    const saved = await this.referralsRepository.save(referral);
+      if (!lockedReferral || lockedReferral.status === ReferralStatus.REWARDED) {
+        return null;
+      }
+
+      const confirmedDepositCount = await manager
+        .createQueryBuilder(Transaction, 'transaction')
+        .where('transaction.userId = :userId', { userId: refereeId })
+        .andWhere('transaction.type = :type', { type: TransactionType.DEPOSIT })
+        .andWhere('transaction.status = :status', {
+          status: TransactionStatus.SUCCESS,
+        })
+        .andWhere('transaction.txHash IS NOT NULL')
+        .andWhere("transaction.txHash <> ''")
+        .getCount();
+
+      if (confirmedDepositCount === 0) {
+        return null;
+      }
+
+      const referrer = await manager.findOne(User, {
+        where: { id: lockedReferral.referrerId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!referrer) {
+        throw new NotFoundException('Referrer not found');
+      }
+
+      const balances = { ...(referrer.balances || {}) };
+      const current = parseFloat(String(balances[rewardCurrency] ?? 0));
+      balances[rewardCurrency] = current + parseFloat(rewardAmount);
+      referrer.balances = balances as any;
+      await manager.save(User, referrer);
+
+      lockedReferral.status = ReferralStatus.REWARDED;
+      lockedReferral.rewardAmount = rewardAmount;
+      lockedReferral.rewardCurrency = rewardCurrency;
+      lockedReferral.rewardedAt = new Date();
+      const savedReferral = await manager.save(Referral, lockedReferral);
+
+      const rewardTx = manager.create(Transaction, {
+        userId: lockedReferral.referrerId,
+        type: TransactionType.DEPOSIT,
+        amount: String(rewardAmount),
+        currency: rewardCurrency,
+        status: TransactionStatus.SUCCESS,
+        reference: `referral:${savedReferral.id}`,
+        metadata: {
+          source: 'REFERRAL_REWARD',
+          referralId: savedReferral.id,
+          refereeId,
+        },
+      } as Partial<Transaction>);
+      await manager.save(Transaction, rewardTx);
+
+      return { saved: savedReferral, referrer };
+    });
+
+    if (!rewarded) {
+      return;
+    }
+
+    const { saved, referrer } = rewarded;
 
     await this.activityFeedService
       .append(
-        referral.referrerId,
+        saved.referrerId,
         ActivityFeedType.REFERRAL_REWARD,
         saved.id,
         'Referral',
@@ -192,6 +274,8 @@ export class ReferralsService {
     await this.notificationsService.dispatch(
       referral.referrerId,
       NotificationType.REFERRAL_REWARDED,
+      saved.referrerId,
+      NotificationType.TRANSACTION,
       'Referral Reward Earned',
       `You earned ${rewardAmount} ${rewardCurrency} from your referral.`,
       {
@@ -202,8 +286,23 @@ export class ReferralsService {
       },
     );
 
+    if (referrer && referrer.fcmTokens && referrer.fcmTokens.length > 0) {
+      this.firebaseService
+        .sendToTokens(
+          referrer.fcmTokens,
+          'Referral Reward Earned',
+          `You earned ${rewardAmount} ${rewardCurrency} from your referral.`,
+          {
+            referralId: saved.id,
+          },
+        )
+        .catch((err) =>
+          this.logger.error(`Failed to send Referral FCM: ${err.message}`),
+        );
+    }
+
     this.logger.log(
-      `Referral reward issued for referrer ${referral.referrerId} and referee ${refereeId}`,
+      `Referral reward issued for referrer ${saved.referrerId} and referee ${refereeId}`,
     );
 
     this.webhookService

@@ -213,6 +213,18 @@ export class RateAlertsService {
     const currentRateNum = currentRate.toNumber();
     const now = new Date();
 
+    // Atomically claim the alert before dispatching side effects.
+    const claim = await this.rateAlertsRepository
+      .createQueryBuilder()
+      .update(RateAlert)
+      .set({ isActive: false, triggeredAt: now })
+      .where('id = :id AND "isActive" = true', { id: alert.id })
+      .execute();
+
+    if (!claim.affected || claim.affected === 0) {
+      return;
+    }
+
     await this.notificationsService.dispatch(
       alert.userId,
       NotificationType.RATE_ALERT_TRIGGERED,
@@ -242,15 +254,6 @@ export class RateAlertsService {
         ),
       );
 
-    // Atomically deactivate only if still active, preventing a double-trigger
-    // when multiple scheduler instances evaluate the same alert concurrently.
-    await this.rateAlertsRepository
-      .createQueryBuilder()
-      .update(RateAlert)
-      .set({ isActive: false, triggeredAt: now })
-      .where('id = :id AND "isActive" = true', { id: alert.id })
-      .execute();
-
     await this.auditLogsService.logSystemEvent(
       AuditAction.RATE_ALERT_TRIGGERED,
       alert.id,
@@ -273,74 +276,6 @@ export class RateAlertsService {
       );
   }
 
-  private async reactivateRecurringAlerts(): Promise<number> {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
-
-    const recurringAlerts = await this.rateAlertsRepository.find({
-      where: {
-        recurring: true,
-        isActive: false,
-        triggeredAt: LessThanOrEqual(cutoff),
-      },
-    });
-
-    if (recurringAlerts.length === 0) {
-      return 0;
-    }
-
-    recurringAlerts.forEach((alert) => {
-      alert.isActive = true;
-    });
-
-    await this.rateAlertsRepository.save(recurringAlerts);
-
-    return recurringAlerts.length;
-  }
-// src/rate-alerts/rate-alerts.service.ts
-// (Locate and update the triggerAlert method roughly as follows:)
-
-async triggerAlert(alertId: string, currentRate: number): Promise<boolean> {
-  // 1. Perform the atomic claim FIRST using a conditional update
-  const updateResult = await this.rateAlertRepository.update(
-    { id: alertId, isActive: true }, // Ensures it hasn't already been triggered in this window
-    { isActive: false, lastTriggeredAt: new Date() }
-  );
-
-  // If affected is 0, another scheduler instance already claimed and triggered this alert
-  if (!updateResult.affected || updateResult.affected === 0) {
-    return false;
-  }
-
-  // 2. Only proceed with notifications, feed items, audit logs, and webhooks AFTER a successful claim
-  try {
-    const alert = await this.rateAlertRepository.findOne({ where: { id: alertId } });
-    if (!alert) return false;
-
-    // Dispatch notification
-    await this.notificationsService.dispatch({
-      recipientId: alert.userId,
-      channel: alert.notificationChannel || 'EMAIL',
-      payload: {
-        title: 'Rate Alert Triggered',
-        message: `Your rate alert for ${alert.currencyPair} has been triggered at rate ${currentRate}`,
-      },
-    });
-
-    // Append unified activity feed
-    await this.activityFeedService.append({
-      userId: alert.userId,
-      type: 'RATE_ALERT',
-      title: 'Rate Alert Triggered',
-      description: `Target rate reached for ${alert.currencyPair}`,
-    });
-
-    return true;
-  } catch (error) {
-    this.logger.error(`Failed to dispatch notifications for rate alert ${alertId}: ${error.message}`);
-    // Optional: rollback or handle failure state if required by business logic
-    throw error;
-  }
-}
   private toResponseDto(alert: RateAlert): RateAlertResponseDto {
     return {
       id: alert.id,

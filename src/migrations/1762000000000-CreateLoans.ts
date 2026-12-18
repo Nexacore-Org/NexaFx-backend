@@ -106,36 +106,9 @@ export class CreateLoans1762000000000 implements MigrationInterface {
       CREATE INDEX "IDX_loan_repayments_loanId_status"
         ON "loan_repayments" ("loanId", "status")
     `);
-
-    // compliance_flags table
-    await queryRunner.query(`
-      CREATE TABLE "compliance_flags" (
-        "id"          uuid         NOT NULL DEFAULT uuid_generate_v4(),
-        "userId"      uuid         NOT NULL,
-        "reason"      varchar(255) NOT NULL,
-        "entityId"    uuid         NULL,
-        "isResolved"  boolean      NOT NULL DEFAULT false,
-        "resolvedAt"  TIMESTAMP WITH TIME ZONE NULL,
-        "createdAt"   TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
-        CONSTRAINT "PK_compliance_flags" PRIMARY KEY ("id"),
-        CONSTRAINT "FK_compliance_flags_user"
-          FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE CASCADE
-      )
-    `);
-
-    await queryRunner.query(`
-      CREATE INDEX "IDX_compliance_flags_userId_isResolved"
-        ON "compliance_flags" ("userId", "isResolved")
-    `);
-
-    await queryRunner.query(`
-      CREATE INDEX "IDX_compliance_flags_userId_createdAt"
-        ON "compliance_flags" ("userId", "createdAt")
-    `);
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query('DROP TABLE IF EXISTS "compliance_flags"');
     await queryRunner.query('DROP TABLE IF EXISTS "loan_repayments"');
     await queryRunner.query('DROP TABLE IF EXISTS "loan_applications"');
     await queryRunner.query(

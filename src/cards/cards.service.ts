@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import Stripe from 'stripe';
 import { ConfigService } from '@nestjs/config';
 import { VirtualCard, CardStatus } from './entities/virtual-card.entity';
@@ -37,6 +37,7 @@ export class CardsService {
     private transactionRepository: Repository<Transaction>,
     private configService: ConfigService,
     private usersService: UsersService,
+    private dataSource: DataSource,
   ) {
     const secret = this.configService.get<string>('STRIPE_SECRET_KEY');
     if (secret) {
@@ -130,10 +131,13 @@ export class CardsService {
     await this.checkUserKycApproved(userId);
 
     const existingCard = await this.virtualCardRepository.findOne({
-      where: { userId, status: CardStatus.ACTIVE },
+      where: [
+        { userId, status: CardStatus.ACTIVE },
+        { userId, status: CardStatus.FROZEN },
+      ],
     });
     if (existingCard) {
-      throw new BadRequestException('User already has an active card');
+      throw new BadRequestException('User already has an active or frozen card');
     }
 
     const user = await this.userRepository.findOne({ where: { id: userId } });
@@ -193,6 +197,9 @@ export class CardsService {
 
   async freezeCard(cardId: string, userId: string): Promise<VirtualCard> {
     const card = await this.getCardById(cardId, userId);
+    if (card.status !== CardStatus.ACTIVE) {
+      throw new BadRequestException(`Cannot freeze card in ${card.status} state`);
+    }
 
     await this.stripe.issuing.cards.update(card.stripeCardId, {
       status: 'inactive',
@@ -204,6 +211,9 @@ export class CardsService {
 
   async unfreezeCard(cardId: string, userId: string): Promise<VirtualCard> {
     const card = await this.getCardById(cardId, userId);
+    if (card.status !== CardStatus.FROZEN) {
+      throw new BadRequestException(`Cannot unfreeze card in ${card.status} state`);
+    }
 
     await this.stripe.issuing.cards.update(card.stripeCardId, {
       status: 'active',
@@ -215,6 +225,9 @@ export class CardsService {
 
   async cancelCard(cardId: string, userId: string): Promise<void> {
     const card = await this.getCardById(cardId, userId);
+    if (card.status === CardStatus.CANCELLED) {
+      throw new BadRequestException('Card is already cancelled');
+    }
 
     await this.stripe.issuing.cards.update(card.stripeCardId, {
       status: 'canceled',
@@ -233,10 +246,14 @@ export class CardsService {
 
     const updateData: any = {};
     if (dto.spendLimit !== undefined) {
+      const spendLimit = Number(dto.spendLimit);
+      if (!Number.isFinite(spendLimit) || spendLimit <= 0) {
+        throw new BadRequestException('spendLimit must be a positive decimal value');
+      }
       updateData.spending_controls = {
         spending_limits: [
           {
-            amount: Math.round(parseFloat(dto.spendLimit) * 100),
+            amount: Math.round(spendLimit * 100),
             currency: 'usd',
             interval: 'all_time',
           },
@@ -318,11 +335,19 @@ export class CardsService {
   private async handleAuthorizationRequest(
     authorization: Stripe.Issuing.Authorization,
   ): Promise<void> {
-    const stripeCardId = typeof authorization.card === 'string' ? authorization.card : authorization.card.id;
+    const stripeCardId =
+      typeof authorization.card === 'string'
+        ? authorization.card
+        : authorization.card.id;
     const card = await this.virtualCardRepository.findOne({
       where: { stripeCardId },
     });
     if (!card) {
+      await this.stripe.issuing.authorizations.decline(authorization.id);
+      return;
+    }
+
+    if (card.status !== CardStatus.ACTIVE) {
       await this.stripe.issuing.authorizations.decline(authorization.id);
       return;
     }
@@ -335,10 +360,19 @@ export class CardsService {
       return;
     }
 
-    const usdBalance = user.balances?.USD || 0;
-    const authorizationAmount = authorization.amount / 100;
+    const pendingAmount =
+      (authorization as any).pending_request?.amount ?? authorization.amount ?? 0;
+    const pendingCurrency = (
+      (authorization as any).pending_request?.currency ??
+      (authorization as any).currency ??
+      'usd'
+    ).toUpperCase();
+    const authorizationAmount = Math.abs(Number(pendingAmount)) / 100;
+    const balance = parseFloat(
+      (user.balances?.[pendingCurrency] ?? 0).toString(),
+    );
 
-    if (usdBalance < authorizationAmount) {
+    if (!Number.isFinite(authorizationAmount) || balance < authorizationAmount) {
       await this.stripe.issuing.authorizations.decline(authorization.id);
       return;
     }
@@ -349,7 +383,10 @@ export class CardsService {
   private async handleTransactionCreated(
     stripeTransaction: Stripe.Issuing.Transaction,
   ): Promise<void> {
-    const stripeCardId = typeof stripeTransaction.card === 'string' ? stripeTransaction.card : stripeTransaction.card.id;
+    const stripeCardId =
+      typeof stripeTransaction.card === 'string'
+        ? stripeTransaction.card
+        : stripeTransaction.card.id;
     const card = await this.virtualCardRepository.findOne({
       where: { stripeCardId },
     });
@@ -357,53 +394,55 @@ export class CardsService {
       return;
     }
 
-    const existingTransaction = await this.transactionRepository.findOne({
-      where: {
+    const amount = Number(stripeTransaction.amount) / 100; // negative=capture debit, positive=refund credit
+    const currency = (stripeTransaction.currency || 'usd').toUpperCase();
+
+    await this.dataSource.transaction(async (manager) => {
+      const existing = await manager
+        .createQueryBuilder(Transaction, 'transaction')
+        .where('transaction.userId = :userId', { userId: card.userId })
+        .andWhere(`transaction.metadata ->> 'stripeTransactionId' = :stripeTransactionId`, {
+          stripeTransactionId: stripeTransaction.id,
+        })
+        .getOne();
+      if (existing) {
+        return;
+      }
+
+      const user = await manager.findOne(User, {
+        where: { id: card.userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user) {
+        this.logger.warn(`Card webhook user not found for card ${card.id}`);
+        return;
+      }
+
+      const balances = { ...(user.balances || {}) };
+      const currentBalance = parseFloat((balances[currency] ?? 0).toString());
+      const nextBalance = currentBalance + amount; // amount signed: negative debits, positive credits
+      if (amount < 0 && nextBalance < 0) {
+        // Do not throw (would cause webhook retries). Log and ack.
+        this.logger.warn(
+          `Insufficient balance for card capture ${stripeTransaction.id}; skipping debit`,
+        );
+        return;
+      }
+
+      balances[currency] = nextBalance;
+      user.balances = balances as any;
+      await manager.save(User, user);
+
+      const tx = manager.create(Transaction, {
         userId: card.userId,
-        metadata: { stripeTransactionId: stripeTransaction.id },
-      },
+        type: amount < 0 ? TransactionType.WITHDRAW : TransactionType.DEPOSIT,
+        amount: Math.abs(amount).toString(),
+        currency,
+        status: TransactionStatus.SUCCESS,
+        stripeTransactionId: stripeTransaction.id,
+        metadata: { stripeTransactionId: stripeTransaction.id, cardId: card.id },
+      } as Partial<Transaction>);
+      await manager.save(Transaction, tx);
     });
-    if (existingTransaction) {
-      return;
-    }
-
-    const amount = stripeTransaction.amount / 100;
-    const currency = stripeTransaction.currency.toUpperCase();
-
-    // Update user balance
-    const user = await this.usersService.findById(card.userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
-
-    user.balances ??= {};
-
-    const currentBalance = parseFloat(
-      user.balances[currency]?.toString() ?? '0',
-    );
-
-    const newBalance = currentBalance - amount;
-
-    if (newBalance < 0) {
-      throw new BadRequestException('Insufficient balance');
-    }
-
-    user.balances[currency] = newBalance;
-
-    await this.usersService.updateByUserId(card.userId, {
-      balances: user.balances,
-    });
-
-    // Create transaction record
-    const transaction = this.transactionRepository.create({
-      userId: card.userId,
-      type: TransactionType.WITHDRAW,
-      amount: amount.toString(),
-      currency,
-      status: TransactionStatus.SUCCESS,
-      metadata: { stripeTransactionId: stripeTransaction.id, cardId: card.id },
-    });
-
-    await this.transactionRepository.save(transaction);
   }
 }

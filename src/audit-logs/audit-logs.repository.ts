@@ -98,19 +98,23 @@ export class AuditLogsRepository extends Repository<AuditLog> {
 
     const start = from || startDate;
     const end = to || endDate;
+    const inclusiveEnd = end ? new Date(end) : undefined;
+    if (inclusiveEnd && /^\d{4}-\d{2}-\d{2}$/.test(String(end))) {
+      inclusiveEnd.setHours(23, 59, 59, 999);
+    }
 
-    if (start && end) {
+    if (start && inclusiveEnd) {
       query.andWhere('audit_log.createdAt BETWEEN :start AND :end', {
         start: new Date(start),
-        end: new Date(end),
+        end: inclusiveEnd,
       });
     } else if (start) {
       query.andWhere('audit_log.createdAt >= :start', {
         start: new Date(start),
       });
-    } else if (end) {
+    } else if (inclusiveEnd) {
       query.andWhere('audit_log.createdAt <= :end', {
-        end: new Date(end),
+        end: inclusiveEnd,
       });
     }
 

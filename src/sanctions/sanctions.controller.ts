@@ -7,18 +7,17 @@ import {
   Body,
   Query,
   UseGuards,
-  ParseIntPipe,
-  DefaultValuePipe,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
   ApiBearerAuth,
   ApiOperation,
-  ApiQuery,
   ApiParam,
 } from '@nestjs/swagger';
 import { SanctionsService } from './sanctions.service';
 import { OverrideScreeningDto } from './dto/override-screening.dto';
+import { ListScreeningsDto } from './dto/list-screenings.dto';
 import { ScreeningStatus } from './entities/kyc-screening.entity';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -39,22 +38,19 @@ export class SanctionsController {
   @Get('v2/sanctions/me')
   @ApiOperation({ summary: 'Get your latest screening result' })
   async getMyScreening(@CurrentUser() user: CurrentUserPayload) {
-    return this.sanctionsService.getLatestScreening(user.userId);
+    const screening = await this.sanctionsService.getLatestScreening(user.userId);
+    // Never expose matches/score/override details to the screened user.
+    const status =
+      screening?.status === ScreeningStatus.CLEAR ? 'VERIFIED' : 'UNDER_REVIEW';
+    return { status };
   }
 
   @Get('admin/sanctions/screenings')
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
   @ApiOperation({ summary: 'List all screenings (Admin)' })
-  @ApiQuery({ name: 'status', enum: ScreeningStatus, required: false })
-  @ApiQuery({ name: 'page', type: Number, required: false })
-  @ApiQuery({ name: 'limit', type: Number, required: false })
-  async listScreenings(
-    @Query('status') status?: ScreeningStatus,
-    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page = 1,
-    @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit = 20,
-  ) {
-    return this.sanctionsService.listScreenings(status, page, limit);
+  async listScreenings(@Query() query: ListScreeningsDto) {
+    return this.sanctionsService.listScreenings(query.status, query.page, query.limit);
   }
 
   @Patch('admin/sanctions/screenings/:id/override')
@@ -65,7 +61,7 @@ export class SanctionsController {
   })
   @ApiParam({ name: 'id', type: String })
   async overrideScreening(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
     @Body() dto: OverrideScreeningDto,
     @CurrentUser() user: CurrentUserPayload,
   ) {
@@ -77,7 +73,7 @@ export class SanctionsController {
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
   @ApiOperation({ summary: 'Trigger a manual screening for a user (Admin)' })
   @ApiParam({ name: 'userId', type: String })
-  async screenUser(@Param('userId') userId: string) {
+  async screenUser(@Param('userId', new ParseUUIDPipe()) userId: string) {
     return this.sanctionsService.screenUser(userId);
   }
 

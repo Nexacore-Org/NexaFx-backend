@@ -47,6 +47,14 @@ export class AuditLogExportJob {
   @Column({ type: 'varchar', length: 255, nullable: true })
   filename: string | null;
 
+  // storage key for the generated export file
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  storageKey: string | null;
+
+  // sha256 hash of the generated file
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  fileHash: string | null;
+
   // size in bytes after generation
   @Column({ type: 'bigint', nullable: true })
   fileSize: number | null;

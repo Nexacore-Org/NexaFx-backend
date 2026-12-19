@@ -68,6 +68,24 @@ export class S3StorageService implements StorageService {
     });
   }
 
+  async download(key: string): Promise<Buffer> {
+    const res = await this.s3Client.send(
+      new GetObjectCommand({ Bucket: this.bucketName, Key: key }),
+    );
+    const body: any = res.Body;
+    if (!body) {
+      throw new BadRequestException('Empty storage object');
+    }
+    if (typeof body.transformToByteArray === 'function') {
+      return Buffer.from(await body.transformToByteArray());
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
   async delete(key: string): Promise<void> {
     this.logger.log(`Deleting from S3 bucket ${this.bucketName}: ${key}`);
 

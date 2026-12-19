@@ -37,46 +37,54 @@ describe('SanctionsController', () => {
   });
 
   describe('getMyScreening', () => {
-    it('should call sanctionsService.getLatestScreening with the correct userId', async () => {
-      const req = { user: { userId: 'user1' } };
-      await controller.getMyScreening(req as any);
+    it('returns only minimal status for the current user (no matches/score/override)', async () => {
+      (service.getLatestScreening as jest.Mock).mockResolvedValue({
+        status: ScreeningStatus.WARNING,
+        matches: [{ name: 'x' }],
+        score: 99,
+        overriddenBy: 'admin',
+        overrideReason: 'secret',
+      });
+
+      const result = await controller.getMyScreening({ userId: 'user1' } as any);
+
       expect(service.getLatestScreening).toHaveBeenCalledWith('user1');
+      expect(result).toEqual({ status: 'UNDER_REVIEW' });
+      expect(result).not.toHaveProperty('matches');
+      expect(result).not.toHaveProperty('score');
+      expect(result).not.toHaveProperty('overrideReason');
+    });
+
+    it('maps CLEAR to VERIFIED', async () => {
+      (service.getLatestScreening as jest.Mock).mockResolvedValue({ status: ScreeningStatus.CLEAR });
+      await expect(controller.getMyScreening({ userId: 'user1' } as any)).resolves.toEqual({ status: 'VERIFIED' });
     });
   });
 
   describe('listScreenings', () => {
-    it('should call sanctionsService.listScreenings with the correct parameters', async () => {
-      await controller.listScreenings(ScreeningStatus.BLOCKED, 2, 50);
-      expect(service.listScreenings).toHaveBeenCalledWith(
-        ScreeningStatus.BLOCKED,
-        2,
-        50,
-      );
+    it('passes validated query DTO values to service', async () => {
+      await controller.listScreenings({ status: ScreeningStatus.BLOCKED, page: 2, limit: 50 } as any);
+      expect(service.listScreenings).toHaveBeenCalledWith(ScreeningStatus.BLOCKED, 2, 50);
     });
   });
 
   describe('overrideScreening', () => {
-    it('should call sanctionsService.overrideScreening with the correct parameters', async () => {
-      const req = { user: { userId: 'admin1' } };
+    it('calls sanctionsService.overrideScreening with the correct parameters', async () => {
       const dto = { reason: 'test reason' };
-      await controller.overrideScreening('screening1', dto, req as any);
-      expect(service.overrideScreening).toHaveBeenCalledWith(
-        'screening1',
-        'admin1',
-        'test reason',
-      );
+      await controller.overrideScreening('screening1', dto as any, { userId: 'admin1' } as any);
+      expect(service.overrideScreening).toHaveBeenCalledWith('screening1', 'admin1', 'test reason');
     });
   });
 
   describe('screenUser', () => {
-    it('should call sanctionsService.screenUser with the correct userId', async () => {
+    it('calls sanctionsService.screenUser with the correct userId', async () => {
       await controller.screenUser('user1');
       expect(service.screenUser).toHaveBeenCalledWith('user1');
     });
   });
 
   describe('syncOfac', () => {
-    it('should call sanctionsService.syncOfacList', async () => {
+    it('calls sanctionsService.syncOfacList', async () => {
       await controller.syncOfac();
       expect(service.syncOfacList).toHaveBeenCalled();
     });

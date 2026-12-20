@@ -38,7 +38,10 @@ import { MetricsQueryDto } from './dto/metrics-query.dto';
 import * as csv from 'fast-csv';
 import { OverrideTransactionDto } from './dto/override-transaction.dto';
 import { Response } from 'express';
-import { KycRecord, KycStatus } from '../kyc/entities/kyc.entity';
+import {
+  KYCApplication,
+  KycStatus,
+} from '../kyc/entities/kyc-application.entity';
 import { RateAlert } from '../rate-alerts/entities/rate-alert.entity';
 import { AuditLog } from '../audit-logs/entities/audit-log.entity';
 import { AdminAuditLogsQueryDto } from './dto/admin-audit-logs-query.dto';
@@ -77,8 +80,8 @@ export class AdminService {
     private readonly transactionRepository: Repository<Transaction>,
     @InjectRepository(DataRequest)
     private readonly dataRequestRepository: Repository<DataRequest>,
-    @InjectRepository(KycRecord)
-    private readonly kycRepository: Repository<KycRecord>,
+    @InjectRepository(KYCApplication)
+    private readonly kycApplicationRepository: Repository<KYCApplication>,
     @InjectRepository(RateAlert)
     private readonly rateAlertRepository: Repository<RateAlert>,
     @InjectRepository(AuditLog)
@@ -167,10 +170,10 @@ export class AdminService {
     // Calculate Volumes
     const volumes = await this.calculateTransactionVolumes();
 
-    // KYC Metrics (Placeholder for future implementation)
-    // Assuming KycRecord entity exists and has status 'PENDING'
-    // const pendingKyc = await this.kycRepository.count({ where: { status: 'PENDING' } });
-    const pendingKyc = 0; // Placeholder
+    // KYC Metrics
+    const pendingKyc = await this.kycApplicationRepository.count({
+      where: { status: KycStatus.PENDING },
+    });
 
     // Time-series data
     const dailySignups = await this.getDailySignups(fromDate, toDate);
@@ -761,12 +764,7 @@ export class AdminService {
   async getAllRequests(filters: DataRequestQueryDto) {
     const query = this.dataRequestRepository
       .createQueryBuilder('dr')
-      .leftJoinAndMapOne(
-        'dr.user',
-        User,
-        'user',
-        'user.id = dr.userId',
-      )
+      .leftJoinAndMapOne('dr.user', User, 'user', 'user.id = dr.userId')
       .select([
         'dr.id',
         'dr.userId',
@@ -837,7 +835,7 @@ export class AdminService {
       transactionVolume30Days[v.currency] = parseFloat(v.volume) || 0;
     }
 
-    const kycPendingCount = await this.kycRepository.count({
+    const kycPendingCount = await this.kycApplicationRepository.count({
       where: { status: KycStatus.PENDING },
     });
 

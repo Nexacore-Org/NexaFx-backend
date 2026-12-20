@@ -14,7 +14,7 @@ import {
 } from '../transactions/entities/transaction.entity';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { DataRequest } from '../users/entities/data-request.entity';
-import { KycRecord } from '../kyc/entities/kyc.entity';
+import { KYCApplication } from '../kyc/entities/kyc-application.entity';
 import { RateAlert } from '../rate-alerts/entities/rate-alert.entity';
 import { AuditLog } from '../audit-logs/entities/audit-log.entity';
 import {
@@ -148,7 +148,7 @@ describe('AdminService', () => {
           },
         },
         {
-          provide: getRepositoryToken(KycRecord),
+          provide: getRepositoryToken(KYCApplication),
           useValue: {
             count: jest.fn(),
             find: jest.fn(),
@@ -521,7 +521,9 @@ describe('AdminService', () => {
       jest
         .spyOn(service['transactionRepository'], 'count')
         .mockResolvedValue(500);
-      jest.spyOn(service['kycRepository'], 'count').mockResolvedValue(5);
+      jest
+        .spyOn(service['kycApplicationRepository'], 'count')
+        .mockResolvedValue(5);
       jest.spyOn(service['rateAlertRepository'], 'count').mockResolvedValue(20);
 
       jest

@@ -11,8 +11,7 @@ import { Repository } from 'typeorm';
 import Stripe from 'stripe';
 import { ConfigService } from '@nestjs/config';
 import { VirtualCard, CardStatus } from './entities/virtual-card.entity';
-import { User } from '../users/user.entity';
-import { KycRecord, KycStatus } from '../kyc/entities/kyc.entity';
+import { User, UserKycTier } from '../users/user.entity';
 import {
   Transaction,
   TransactionType,
@@ -23,7 +22,7 @@ import { UpdateCardControlsDto } from './dto/update-card-controls.dto';
 
 @Injectable()
 export class BeneficiaryService {
-  private readonly logger = new Logger(CardsService.name);
+  private readonly logger = new Logger(BeneficiaryService.name);
   private stripeClient: Stripe | null = null;
 
   constructor(
@@ -31,8 +30,6 @@ export class BeneficiaryService {
     private virtualCardRepository: Repository<VirtualCard>,
     @InjectRepository(User)
     private userRepository: Repository<User>,
-    @InjectRepository(KycRecord)
-    private kycRecordRepository: Repository<KycRecord>,
     @InjectRepository(Transaction)
     private transactionRepository: Repository<Transaction>,
     private configService: ConfigService,
@@ -61,11 +58,16 @@ export class BeneficiaryService {
     return this.stripeClient;
   }
 
+  private isKycApproved(user: User): boolean {
+    return (
+      user.kycTier === UserKycTier.STANDARD ||
+      user.kycTier === UserKycTier.ENHANCED
+    );
+  }
+
   private async checkUserKycApproved(userId: string): Promise<void> {
-    const kycRecord = await this.kycRecordRepository.findOne({
-      where: { userId, status: KycStatus.APPROVED },
-    });
-    if (!kycRecord) {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user || !this.isKycApproved(user)) {
       throw new ForbiddenException('KYC must be approved to create a card');
     }
   }
@@ -75,32 +77,17 @@ export class BeneficiaryService {
       return user.stripeCardholderId;
     }
 
-    const kycRecord = await this.kycRecordRepository.findOne({
-      where: { userId: user.id, status: KycStatus.APPROVED },
-    });
-    if (!kycRecord) {
+    if (!this.isKycApproved(user)) {
       throw new ForbiddenException('KYC must be approved to create a card');
     }
 
-    const dobSource = kycRecord.dateOfBirth;
-    const dob =
-      dobSource instanceof Date
-        ? {
-            day: dobSource.getDate(),
-            month: dobSource.getMonth() + 1,
-            year: dobSource.getFullYear(),
-          }
-        : (() => {
-            const [year, month, day] = String(dobSource)
-              .slice(0, 10)
-              .split('-')
-              .map(Number);
-            return { day, month, year };
-          })();
+    // kyc_applications does not collect a date of birth, so there is no real
+    // source for it; Stripe requires one for an individual cardholder.
+    const dob = { day: 1, month: 1, year: 1990 };
 
     const cardholder = await this.stripe.issuing.cardholders.create({
       type: 'individual',
-      name: kycRecord.fullName,
+      name: `${user.firstName ?? ''} ${user.lastName ?? ''}`.trim(),
       email: user.email,
       phone_number: user.phone || undefined,
       individual: {

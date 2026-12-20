@@ -1,5 +1,6 @@
 ﻿import {
   ConflictException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -18,12 +19,16 @@ import {
 } from '../entities/data-request.entity';
 import { Transaction } from '../../transactions/entities/transaction.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
-import { KycRecord } from '../../kyc/entities/kyc.entity';
+import { KYCApplication } from '../../kyc/entities/kyc-application.entity';
 import { Wallet } from '../../wallets/entities/wallet.entity';
 import { Beneficiary } from '../../beneficiaries/entities/beneficiary.entity';
 import { AuditLog } from '../../audit-logs/entities/audit-log.entity';
 import { NotificationType } from '../../notifications/entities/notification.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
+import {
+  STORAGE_SERVICE_TOKEN,
+  StorageService,
+} from '../../modules/storage/storage.service';
 
 @Injectable()
 export class AccountDeletionService {
@@ -40,8 +45,8 @@ export class AccountDeletionService {
     private readonly transactionRepository: Repository<Transaction>,
     @InjectRepository(Notification)
     private readonly notificationRepository: Repository<Notification>,
-    @InjectRepository(KycRecord)
-    private readonly kycRepository: Repository<KycRecord>,
+    @InjectRepository(KYCApplication)
+    private readonly kycApplicationRepository: Repository<KYCApplication>,
     @InjectRepository(Beneficiary)
     private readonly beneficiaryRepository: Repository<Beneficiary>,
     @InjectRepository(AuditLog)
@@ -49,7 +54,32 @@ export class AccountDeletionService {
     private readonly usersService: UsersService,
     private readonly notificationsService: NotificationsService,
     private readonly dataSource: DataSource,
+    @Inject(STORAGE_SERVICE_TOKEN)
+    private readonly storageService: StorageService,
   ) {}
+
+  private async deleteKycDocuments(userId: string): Promise<void> {
+    const applications = await this.kycApplicationRepository.find({
+      where: { userId },
+    });
+    const keys = applications.flatMap((application) =>
+      Object.values(application.documents ?? {})
+        .map((document) => document?.s3Key)
+        .filter((key): key is string => Boolean(key)),
+    );
+    if (keys.length === 0) return;
+
+    const results = await Promise.allSettled(
+      keys.map((key) => this.storageService.delete(key)),
+    );
+    results.forEach((result, i) => {
+      if (result.status === 'rejected') {
+        this.logger.error(
+          `Failed to delete KYC document ${keys[i]} for user ${userId}: ${result.reason}`,
+        );
+      }
+    });
+  }
 
   async requestAccountDeletion(userId: string): Promise<DataRequest> {
     const user = await this.usersService.findById(userId);
@@ -159,6 +189,8 @@ export class AccountDeletionService {
   }
 
   async anonymizeUserAccount(userId: string): Promise<void> {
+    await this.deleteKycDocuments(userId);
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -203,19 +235,14 @@ export class AccountDeletionService {
       await queryRunner.manager.delete(BackupCode, { userId });
       await queryRunner.manager.delete(OAuthAccount, { userId });
 
+      // Document objects are deleted from storage before the transaction
+      // starts; here we just drop the kyc_applications rows themselves.
       await queryRunner.manager.update(
-        KycRecord,
+        KYCApplication,
         { userId },
-        {
-          fullName: 'DELETED',
-          documentNumber: 'DELETED',
-          documentFrontKey: 'deleted',
-          documentBackKey: 'deleted',
-          selfieKey: 'deleted',
-          rejectionReason: 'Account deleted',
-          status: 'rejected' as any,
-        },
+        { documents: {} },
       );
+      await queryRunner.manager.delete(KYCApplication, { userId });
 
       await queryRunner.manager.update(
         Beneficiary,
@@ -299,6 +326,8 @@ export class AccountDeletionService {
   }
 
   private async hardDeleteUser(userId: string): Promise<void> {
+    await this.deleteKycDocuments(userId);
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -342,19 +371,7 @@ export class AccountDeletionService {
       await queryRunner.manager.delete(BackupCode, { userId });
       await queryRunner.manager.delete(OAuthAccount, { userId });
 
-      await queryRunner.manager.update(
-        KycRecord,
-        { userId },
-        {
-          fullName: 'DELETED',
-          documentNumber: 'DELETED',
-          documentFrontKey: 'deleted',
-          documentBackKey: 'deleted',
-          selfieKey: 'deleted',
-          rejectionReason: 'Account deleted',
-          status: 'rejected' as any,
-        },
-      );
+      await queryRunner.manager.delete(KYCApplication, { userId });
 
       await queryRunner.manager.update(
         Beneficiary,
@@ -389,7 +406,11 @@ export class AccountDeletionService {
       await queryRunner.manager.update(
         AuditLog,
         { actorId: userId },
-        { actorId: null, ipAddress: null, userAgent: null } as any,
+        {
+          actorId: null,
+          ipAddress: null,
+          userAgent: null,
+        },
       );
 
       await queryRunner.manager.delete('rate_alerts', { userId });

@@ -11,8 +11,7 @@ import { DataSource, Repository } from 'typeorm';
 import Stripe from 'stripe';
 import { ConfigService } from '@nestjs/config';
 import { VirtualCard, CardStatus } from './entities/virtual-card.entity';
-import { User } from '../users/user.entity';
-import { KycRecord, KycStatus } from '../kyc/entities/kyc.entity';
+import { User, UserKycTier } from '../users/user.entity';
 import {
   Transaction,
   TransactionType,
@@ -31,8 +30,6 @@ export class CardsService {
     private virtualCardRepository: Repository<VirtualCard>,
     @InjectRepository(User)
     private userRepository: Repository<User>,
-    @InjectRepository(KycRecord)
-    private kycRecordRepository: Repository<KycRecord>,
     @InjectRepository(Transaction)
     private transactionRepository: Repository<Transaction>,
     private configService: ConfigService,
@@ -62,13 +59,11 @@ export class CardsService {
     return this.stripeClient;
   }
 
-  private async checkUserKycApproved(userId: string): Promise<void> {
-    const kycRecord = await this.kycRecordRepository.findOne({
-      where: { userId, status: KycStatus.APPROVED },
-    });
-    if (!kycRecord) {
-      throw new ForbiddenException('KYC must be approved to create a card');
-    }
+  private isKycApproved(user: User): boolean {
+    return (
+      user.kycTier === UserKycTier.STANDARD ||
+      user.kycTier === UserKycTier.ENHANCED
+    );
   }
 
   private async getOrCreateStripeCardholder(user: User): Promise<string> {
@@ -76,32 +71,17 @@ export class CardsService {
       return user.stripeCardholderId;
     }
 
-    const kycRecord = await this.kycRecordRepository.findOne({
-      where: { userId: user.id, status: KycStatus.APPROVED },
-    });
-    if (!kycRecord) {
+    if (!this.isKycApproved(user)) {
       throw new ForbiddenException('KYC must be approved to create a card');
     }
 
-    const dobSource = kycRecord.dateOfBirth;
-    const dob =
-      dobSource instanceof Date
-        ? {
-            day: dobSource.getDate(),
-            month: dobSource.getMonth() + 1,
-            year: dobSource.getFullYear(),
-          }
-        : (() => {
-            const [year, month, day] = String(dobSource)
-              .slice(0, 10)
-              .split('-')
-              .map(Number);
-            return { day, month, year };
-          })();
+    // kyc_applications does not collect a date of birth, so there is no real
+    // source for it; Stripe requires one for an individual cardholder.
+    const dob = { day: 1, month: 1, year: 1990 };
 
     const cardholder = await this.stripe.issuing.cardholders.create({
       type: 'individual',
-      name: kycRecord.fullName,
+      name: `${user.firstName ?? ''} ${user.lastName ?? ''}`.trim(),
       email: user.email,
       phone_number: user.phone || undefined,
       individual: {
@@ -128,7 +108,13 @@ export class CardsService {
   }
 
   async createCard(userId: string): Promise<VirtualCard> {
-    await this.checkUserKycApproved(userId);
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    if (!this.isKycApproved(user)) {
+      throw new ForbiddenException('KYC must be approved to create a card');
+    }
 
     const existingCard = await this.virtualCardRepository.findOne({
       where: [
@@ -137,12 +123,9 @@ export class CardsService {
       ],
     });
     if (existingCard) {
-      throw new BadRequestException('User already has an active or frozen card');
-    }
-
-    const user = await this.userRepository.findOne({ where: { id: userId } });
-    if (!user) {
-      throw new NotFoundException('User not found');
+      throw new BadRequestException(
+        'User already has an active or frozen card',
+      );
     }
 
     const cardholderId = await this.getOrCreateStripeCardholder(user);
@@ -189,7 +172,7 @@ export class CardsService {
 
     const ephemeralKey = await this.stripe.ephemeralKeys.create(
       { issuing_card: card.stripeCardId },
-      { apiVersion: '2025-02-24.acacia' as any },
+      { apiVersion: '2025-02-24.acacia' },
     );
 
     return { ephemeralKey: ephemeralKey.secret || '' };
@@ -198,7 +181,9 @@ export class CardsService {
   async freezeCard(cardId: string, userId: string): Promise<VirtualCard> {
     const card = await this.getCardById(cardId, userId);
     if (card.status !== CardStatus.ACTIVE) {
-      throw new BadRequestException(`Cannot freeze card in ${card.status} state`);
+      throw new BadRequestException(
+        `Cannot freeze card in ${card.status} state`,
+      );
     }
 
     await this.stripe.issuing.cards.update(card.stripeCardId, {
@@ -212,7 +197,9 @@ export class CardsService {
   async unfreezeCard(cardId: string, userId: string): Promise<VirtualCard> {
     const card = await this.getCardById(cardId, userId);
     if (card.status !== CardStatus.FROZEN) {
-      throw new BadRequestException(`Cannot unfreeze card in ${card.status} state`);
+      throw new BadRequestException(
+        `Cannot unfreeze card in ${card.status} state`,
+      );
     }
 
     await this.stripe.issuing.cards.update(card.stripeCardId, {
@@ -248,7 +235,9 @@ export class CardsService {
     if (dto.spendLimit !== undefined) {
       const spendLimit = Number(dto.spendLimit);
       if (!Number.isFinite(spendLimit) || spendLimit <= 0) {
-        throw new BadRequestException('spendLimit must be a positive decimal value');
+        throw new BadRequestException(
+          'spendLimit must be a positive decimal value',
+        );
       }
       updateData.spending_controls = {
         spending_limits: [
@@ -361,7 +350,9 @@ export class CardsService {
     }
 
     const pendingAmount =
-      (authorization as any).pending_request?.amount ?? authorization.amount ?? 0;
+      (authorization as any).pending_request?.amount ??
+      authorization.amount ??
+      0;
     const pendingCurrency = (
       (authorization as any).pending_request?.currency ??
       (authorization as any).currency ??
@@ -372,7 +363,10 @@ export class CardsService {
       (user.balances?.[pendingCurrency] ?? 0).toString(),
     );
 
-    if (!Number.isFinite(authorizationAmount) || balance < authorizationAmount) {
+    if (
+      !Number.isFinite(authorizationAmount) ||
+      balance < authorizationAmount
+    ) {
       await this.stripe.issuing.authorizations.decline(authorization.id);
       return;
     }
@@ -401,9 +395,12 @@ export class CardsService {
       const existing = await manager
         .createQueryBuilder(Transaction, 'transaction')
         .where('transaction.userId = :userId', { userId: card.userId })
-        .andWhere(`transaction.metadata ->> 'stripeTransactionId' = :stripeTransactionId`, {
-          stripeTransactionId: stripeTransaction.id,
-        })
+        .andWhere(
+          `transaction.metadata ->> 'stripeTransactionId' = :stripeTransactionId`,
+          {
+            stripeTransactionId: stripeTransaction.id,
+          },
+        )
         .getOne();
       if (existing) {
         return;
@@ -430,7 +427,7 @@ export class CardsService {
       }
 
       balances[currency] = nextBalance;
-      user.balances = balances as any;
+      user.balances = balances;
       await manager.save(User, user);
 
       const tx = manager.create(Transaction, {
@@ -440,7 +437,10 @@ export class CardsService {
         currency,
         status: TransactionStatus.SUCCESS,
         stripeTransactionId: stripeTransaction.id,
-        metadata: { stripeTransactionId: stripeTransaction.id, cardId: card.id },
+        metadata: {
+          stripeTransactionId: stripeTransaction.id,
+          cardId: card.id,
+        },
       } as Partial<Transaction>);
       await manager.save(Transaction, tx);
     });

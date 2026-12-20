@@ -8,7 +8,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { ReportsModule } from './reports/reports.module';
 import { DataRequest } from '../users/entities/data-request.entity';
 import { TransactionLimitsModule } from '../transactions/transaction-limits.module';
-import { KycRecord } from '../kyc/entities/kyc.entity';
+import { KYCApplication } from '../kyc/entities/kyc-application.entity';
 import { RateAlert } from '../rate-alerts/entities/rate-alert.entity';
 import { AuditLog } from '../audit-logs/entities/audit-log.entity';
 import { KycModule } from '../kyc/kyc.module';
@@ -26,7 +26,7 @@ import { TransactionsModule } from '../transactions/transaction.module';
       User,
       Transaction,
       DataRequest,
-      KycRecord,
+      KYCApplication,
       RateAlert,
       AuditLog,
       MigrationSnapshot,

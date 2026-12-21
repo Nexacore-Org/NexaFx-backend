@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -15,6 +16,8 @@ import { User, UserKycTier } from '../users/user.entity';
 import { OpenSanctionsProvider } from './providers/open-sanctions.provider';
 import { OfacProvider } from './providers/ofac.provider';
 import { WatchlistMatch } from './interfaces/watchlist-provider.interface';
+import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuditAction } from '../audit-logs/entities/audit-log.entity';
 
 const SCORE_WARNING_THRESHOLD = 30;
 const SCORE_BLOCK_THRESHOLD = 70;
@@ -30,6 +33,7 @@ export class SanctionsService {
     private readonly userRepo: Repository<User>,
     private readonly openSanctions: OpenSanctionsProvider,
     private readonly ofac: OfacProvider,
+    private readonly auditLogsService: AuditLogsService,
   ) {}
 
   async screenUser(userId: string): Promise<KycScreening> {
@@ -96,6 +100,19 @@ export class SanctionsService {
       `Screened user ${userId}: score=${topScore} status=${status} provider=${provider} failed=${providerFailed}`,
     );
 
+    await this.auditLogsService.createLog({
+      actorId: null,
+      action: AuditAction.USER_UPDATED,
+      description: `Manual/automated sanctions screen completed for user ${userId} (${status})`,
+      metadata: {
+        event: 'sanctions.screen',
+        userId,
+        screeningId: screening.id,
+        status,
+        provider,
+      },
+    });
+
     return screening;
   }
 
@@ -111,12 +128,15 @@ export class SanctionsService {
     page = 1,
     limit = 20,
   ): Promise<{ data: KycScreening[]; total: number }> {
+    const safePage = Math.max(1, page);
+    const safeLimit = Math.min(100, Math.max(1, limit));
     const qb = this.screeningRepo
       .createQueryBuilder('s')
-      .leftJoinAndSelect('s.user', 'user')
+      .leftJoin('s.user', 'user')
+      .addSelect(['user.id', 'user.email', 'user.firstName', 'user.lastName'])
       .orderBy('s.createdAt', 'DESC')
-      .skip((page - 1) * limit)
-      .take(limit);
+      .skip((safePage - 1) * safeLimit)
+      .take(safeLimit);
 
     if (status) {
       qb.where('s.status = :status', { status });
@@ -143,6 +163,13 @@ export class SanctionsService {
       throw new ForbiddenException('Screening is already CLEAR');
     }
 
+    if (screening.status === ScreeningStatus.ERROR) {
+      throw new BadRequestException(
+        'ERROR screenings cannot be overridden; re-screen the user after providers recover',
+      );
+    }
+
+    const previousStatus = screening.status;
     screening.status = ScreeningStatus.CLEAR;
     screening.overriddenBy = adminUserId;
     screening.overrideReason = reason;
@@ -153,6 +180,19 @@ export class SanctionsService {
     this.logger.log(
       `Screening ${screeningId} overridden by ${adminUserId}: ${reason}`,
     );
+
+    await this.auditLogsService.createLog({
+      actorId: adminUserId,
+      action: AuditAction.USER_UPDATED,
+      description: `Sanctions screening ${screeningId} overridden to CLEAR`,
+      metadata: {
+        event: 'sanctions.override',
+        screeningId,
+        userId: screening.userId,
+        previousStatus,
+        reason,
+      },
+    });
 
     return screening;
   }

@@ -21,6 +21,10 @@ import {
 } from './entities/audit-log-schedule.entity';
 import { AuditLog } from './entities/audit-log.entity';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'crypto';
+import Mailgun from 'mailgun.js';
+import * as FormData from 'form-data';
+import { STORAGE_SERVICE_TOKEN, StorageService } from '../modules/storage/storage.service';
 import { toCsvRow } from '../common/utils/csv.util';
 
 @Injectable()
@@ -33,6 +37,8 @@ export class AuditLogsService {
     private readonly exportJobRepository: AuditLogExportJobRepository,
     private readonly scheduleRepository: AuditLogScheduleRepository,
     private readonly configService: ConfigService,
+    @Inject(STORAGE_SERVICE_TOKEN)
+    private readonly storageService: StorageService,
   ) {}
 
   async createLog(createAuditLogDto: CreateAuditLogDto): Promise<void> {
@@ -187,8 +193,31 @@ export class AuditLogsService {
     });
   }
 
+  private async fetchAllLogs(filters: {
+    startDate?: string;
+    endDate?: string;
+    userId?: string;
+    action?: string;
+  }): Promise<AuditLog[]> {
+    const pageSize = 1000;
+    let page = 1;
+    const all: AuditLog[] = [];
+    for (;;) {
+      const result = await this.auditLogsRepository.findLogsWithPagination(
+        { ...filters, page, limit: pageSize } as GetAuditLogsDto,
+        { includeSensitive: true },
+      );
+      all.push(...result.logs);
+      if (result.logs.length < pageSize || all.length >= result.pagination.total) {
+        break;
+      }
+      page += 1;
+    }
+    return all;
+  }
+
   /**
-   * Export audit logs - handles both sync (for small exports) and async (for large)
+   * Export audit logs - pages through all rows and stores the generated file.
    */
   async exportAuditLogs(
     adminUserId: string,
@@ -200,39 +229,20 @@ export class AuditLogsService {
     },
     format: 'PDF' | 'CSV',
   ): Promise<{ jobId: string; data?: Buffer; isAsync: boolean }> {
-    // Create export job record
     const job = await this.exportJobRepository.createJob(
       adminUserId,
       format as ExportFormat,
       filters,
     );
 
-    // Fetch all logs matching filters (with sensitive included for export)
-    const allFilters: GetAuditLogsDto = {
-      ...filters,
-      page: 1,
-      limit: 99999, // fetch all
-    };
-
     try {
-      await this.exportJobRepository.updateJobStatus(
-        job.id,
-        ExportJobStatus.PROCESSING,
-      );
+      await this.exportJobRepository.updateJobStatus(job.id, ExportJobStatus.PROCESSING);
 
-      const result = await this.auditLogsRepository.findLogsWithPagination(
-        allFilters,
-        { includeSensitive: true },
-      );
-
-      const logs = result.logs;
-
-      // For large exports, return async job; for small, return buffer
+      const logs = await this.fetchAllLogs(filters);
       const isAsync = logs.length > 5000;
 
-      let buffer: Buffer | undefined;
+      let buffer: Buffer;
       let filename: string;
-
       if (format === 'PDF') {
         const pdfResult = await this.generatePdfExport(logs, filters);
         buffer = pdfResult.buffer;
@@ -243,43 +253,38 @@ export class AuditLogsService {
         filename = csvResult.filename;
       }
 
-      // Update job with completion details
-      await this.exportJobRepository.updateJobStatus(
-        job.id,
-        ExportJobStatus.COMPLETED,
+      const fileHash = createHash('sha256').update(buffer).digest('hex');
+      const storageKey = await this.storageService.upload(
         {
-          filename,
-          fileSize: buffer.length,
-          recordCount: logs.length,
-        },
+          buffer,
+          size: buffer.length,
+          mimetype: format === 'PDF' ? 'application/pdf' : 'text/csv',
+          originalname: filename,
+        } as any,
+        'audit-exports',
       );
 
-      // Log the export action
+      await this.exportJobRepository.updateJobStatus(job.id, ExportJobStatus.COMPLETED, {
+        filename,
+        fileSize: buffer.length,
+        recordCount: logs.length,
+        storageKey,
+        fileHash,
+      } as any);
+
       await this.createLog({
         userId: adminUserId,
         action: 'AUDIT_EXPORT',
         entity: AuditEntityType.SYSTEM,
         entityId: job.id,
-        metadata: {
-          format,
-          recordCount: logs.length,
-          filters,
-          filename,
-        },
+        metadata: { format, recordCount: logs.length, filters, filename, fileHash },
       });
 
       return { jobId: job.id, data: isAsync ? undefined : buffer, isAsync };
     } catch (error: unknown) {
       const err = error instanceof Error ? error : new Error(String(error));
-      this.logger.error(
-        `Export job ${job.id} failed: ${err.message}`,
-        err.stack,
-      );
-      await this.exportJobRepository.updateJobStatus(
-        job.id,
-        ExportJobStatus.FAILED,
-        { errorMessage: err.message },
-      );
+      this.logger.error(`Export job ${job.id} failed: ${err.message}`, err.stack);
+      await this.exportJobRepository.updateJobStatus(job.id, ExportJobStatus.FAILED, { errorMessage: err.message });
       throw err;
     }
   }
@@ -455,7 +460,7 @@ export class AuditLogsService {
   }
 
   /**
-   * Get export job data for download
+   * Get export job data for download (serves the stored file).
    */
   async downloadExportJob(
     adminUserId: string,
@@ -464,26 +469,12 @@ export class AuditLogsService {
     const job = await this.getExportJobStatus(adminUserId, jobId);
     if (job.status !== ExportJobStatus.COMPLETED)
       throw new BadRequestException('Export job not ready');
-
-    // Re-fetch logs and regenerate export (in prod, would store files)
-    const allFilters: GetAuditLogsDto = {
-      ...job.filters,
-      page: 1,
-      limit: 99999,
-    };
-
-    const result = await this.auditLogsRepository.findLogsWithPagination(
-      allFilters,
-      { includeSensitive: true },
-    );
-
-    const logs = result.logs;
-
-    if (job.format === ExportFormat.PDF) {
-      return await this.generatePdfExport(logs, job.filters);
-    } else {
-      return this.generateCsvExport(logs);
+    if (!job.storageKey) {
+      throw new BadRequestException('Export file is not available');
     }
+
+    const buffer = await this.storageService.download(job.storageKey);
+    return { buffer, filename: job.filename || `audit-export-${job.id}` };
   }
 
   /**
@@ -556,22 +547,31 @@ export class AuditLogsService {
             'PDF',
           );
 
-          // Download and email the result (best-effort)
-          try {
-            const downloadResult = await this.downloadExportJob(
-              schedule.adminUserId,
-              exportJob.jobId,
-            );
-            // TODO: Send email via NotificationsService/Mailgun
-            this.logger.log(
-              `Sent monthly audit export to ${schedule.adminEmail}`,
-            );
-          } catch (e: unknown) {
-            const err = e instanceof Error ? e : new Error(String(e));
-            this.logger.warn(
-              `Failed to email export to ${schedule.adminEmail}: ${err.message}`,
-            );
+          const downloadResult = await this.downloadExportJob(
+            schedule.adminUserId,
+            exportJob.jobId,
+          );
+
+          const apiKey = this.configService.get<string>('MAILGUN_API_KEY');
+          const domain = this.configService.get<string>('MAILGUN_DOMAIN');
+          const fromEmail =
+            this.configService.get<string>('MAILGUN_FROM_EMAIL') ||
+            'no-reply@nexafx.com';
+          if (!apiKey || !domain) {
+            throw new Error('Mail service is not configured; cannot deliver scheduled audit export');
           }
+
+          const mailgun = new Mailgun(FormData as any);
+          const client = mailgun.client({ username: 'api', key: apiKey });
+          await client.messages.create(domain, {
+            from: `NexaFX Audit <${fromEmail}>`,
+            to: [schedule.adminEmail],
+            subject: `Monthly audit export (${filters.startDate} to ${filters.endDate})`,
+            text: `Attached is the scheduled monthly audit export for ${filters.startDate} to ${filters.endDate}.`,
+            attachment: [{ filename: downloadResult.filename, data: downloadResult.buffer }],
+          } as any);
+
+          this.logger.log(`Sent monthly audit export to ${schedule.adminEmail}`);
 
           // Update schedule for next month
           const nextRun = new Date(now.getFullYear(), now.getMonth() + 1, 1);

@@ -58,6 +58,11 @@ export class LocalStorageService implements StorageService {
     return `${baseUrl}/uploads/${normalizedKey}?expires=${expires}&signature=${signature}`;
   }
 
+  async download(key: string): Promise<Buffer> {
+    const fullPath = this.resolveInsideUploads(key);
+    return fs.promises.readFile(fullPath);
+  }
+
   async delete(key: string): Promise<void> {
     const fullPath = this.resolveInsideUploads(key);
     try {

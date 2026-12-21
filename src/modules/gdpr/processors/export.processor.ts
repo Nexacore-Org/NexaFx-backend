@@ -9,6 +9,7 @@ import { instanceToPlain } from 'class-transformer';
 import { PassThrough } from 'stream';
 import Mailgun from 'mailgun.js';
 import * as FormData from 'form-data';
+import { escapeCsvField, toCsvRow } from '../../../common/utils/csv.util';
 
 import { User } from '../../../users/user.entity';
 import { Wallet } from '../../../wallets/entities/wallet.entity';
@@ -148,23 +149,47 @@ export class ExportProcessor extends WorkerHost {
       ),
     }));
 
-    const {
-      password,
-      twoFactorSecret,
-      walletSecretKeyEncrypted,
-      ...safeProfile
-    } = user as any;
+    // Explicit allow-list: never export secrets or internal risk/scoring fields.
+    const safeProfile = user
+      ? {
+          id: user.id,
+          email: user.email,
+          firstName: user.firstName ?? null,
+          lastName: user.lastName ?? null,
+          username: (user as any).username ?? null,
+          phone: (user as any).phone ?? null,
+          stellarPublicKey: (user as any).stellarPublicKey ?? null,
+          kycStatus: (user as any).kycStatus ?? null,
+          preferredCurrency: (user as any).preferredCurrency ?? null,
+          preferredLocale: (user as any).preferredLocale ?? null,
+          createdAt: (user as any).createdAt ?? null,
+          updatedAt: (user as any).updatedAt ?? null,
+        }
+      : null;
+
+    // Export only user-facing audit log fields; exclude sensitive metadata.
+    const safeAuditLogs = auditLogs.map((log: any) => ({
+      id: log.id,
+      action: log.action,
+      severity: log.severity ?? null,
+      status: log.status ?? null,
+      entity: log.entity ?? null,
+      entityId: log.entityId ?? null,
+      actorType: log.actorType ?? null,
+      targetUserId: log.targetUserId ?? null,
+      createdAt: log.createdAt ?? null,
+    }));
 
     return {
-      profile: [safeProfile],
+      profile: safeProfile ? [safeProfile] : [],
       wallets: wallets.map((wallet) => instanceToPlain(wallet)),
-      transactions,
-      ledgerEntries,
-      notifications,
+      transactions: transactions.map((tx) => instanceToPlain(tx)),
+      ledgerEntries: ledgerEntries.map((entry) => instanceToPlain(entry)),
+      notifications: notifications.map((n) => instanceToPlain(n)),
       kycApplications,
-      auditLogs,
-      referrals,
-      rateAlerts,
+      auditLogs: safeAuditLogs,
+      referrals: referrals.map((r) => instanceToPlain(r)),
+      rateAlerts: rateAlerts.map((a) => instanceToPlain(a)),
     };
   }
 
@@ -201,18 +226,9 @@ export class ExportProcessor extends WorkerHost {
       return val !== null && typeof val !== 'object';
     });
     const rows = data.map((item) =>
-      headers
-        .map((header) => {
-          const value = item[header];
-          if (value === null || value === undefined) return '';
-          const str = String(value);
-          return str.includes(',') || str.includes('"') || str.includes('\n')
-            ? `"${str.replace(/"/g, '""')}"`
-            : str;
-        })
-        .join(','),
+      toCsvRow(headers.map((header) => item[header] ?? '')),
     );
-    return [headers.join(','), ...rows].join('\n');
+    return [toCsvRow(headers), ...rows].join('\n');
   }
 
   private async sendEmail(to: string, link: string) {

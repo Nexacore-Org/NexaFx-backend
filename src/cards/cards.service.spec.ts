@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment */
 /**
  * Unit tests for CardsService.
  *
@@ -10,6 +10,7 @@ jest.mock('stripe');
 
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import {
   BadRequestException,
   ForbiddenException,
@@ -18,8 +19,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { CardsService } from './cards.service';
 import { VirtualCard, CardStatus } from './entities/virtual-card.entity';
-import { User } from '../users/user.entity';
-import { KycRecord, KycStatus } from '../kyc/entities/kyc.entity';
+import { User, UserKycTier } from '../users/user.entity';
 import { Transaction } from '../transactions/entities/transaction.entity';
 import { UsersService } from '../users/users.service';
 import StripeMock from '../__mocks__/stripe';
@@ -67,17 +67,9 @@ const buildUser = (overrides: Record<string, unknown> = {}): User =>
     phone: '+1234567890',
     stripeCardholderId: null,
     balances: { USD: 1000 },
+    kycTier: UserKycTier.STANDARD,
     ...overrides,
-  } as unknown as User);
-
-const buildKyc = (overrides: Record<string, unknown> = {}): KycRecord =>
-  ({
-    userId: USER_ID,
-    status: KycStatus.APPROVED,
-    fullName: 'Test User',
-    dateOfBirth: new Date('1990-01-15'),
-    ...overrides,
-  } as unknown as KycRecord);
+  }) as unknown as User;
 
 const buildCard = (overrides: Record<string, unknown> = {}): VirtualCard =>
   ({
@@ -92,7 +84,7 @@ const buildCard = (overrides: Record<string, unknown> = {}): VirtualCard =>
     spendLimit: null,
     blockedMccs: [],
     ...overrides,
-  } as unknown as VirtualCard);
+  }) as unknown as VirtualCard;
 
 // ---------------------------------------------------------------------------
 // Suite
@@ -102,7 +94,6 @@ describe('CardsService', () => {
   let service: CardsService;
   let virtualCardRepo: ReturnType<typeof makeRepo>;
   let userRepo: ReturnType<typeof makeRepo>;
-  let kycRepo: ReturnType<typeof makeRepo>;
   const stripe = StripeMock.__instance;
 
   beforeEach(async () => {
@@ -113,17 +104,16 @@ describe('CardsService', () => {
         CardsService,
         { provide: getRepositoryToken(VirtualCard), useFactory: makeRepo },
         { provide: getRepositoryToken(User), useFactory: makeRepo },
-        { provide: getRepositoryToken(KycRecord), useFactory: makeRepo },
         { provide: getRepositoryToken(Transaction), useFactory: makeRepo },
         { provide: ConfigService, useValue: mockConfigService },
         { provide: UsersService, useValue: mockUsersService },
+        { provide: DataSource, useValue: { transaction: jest.fn() } },
       ],
     }).compile();
 
     service = module.get<CardsService>(CardsService);
     virtualCardRepo = module.get(getRepositoryToken(VirtualCard));
     userRepo = module.get(getRepositoryToken(User));
-    kycRepo = module.get(getRepositoryToken(KycRecord));
   });
 
   it('should be defined', () => {
@@ -135,12 +125,11 @@ describe('CardsService', () => {
   // -------------------------------------------------------------------------
   describe('createCard', () => {
     it('creates a virtual card for a KYC-approved user with no active card', async () => {
-      kycRepo.findOne
-        .mockResolvedValueOnce(buildKyc())  // checkUserKycApproved
-        .mockResolvedValueOnce(buildKyc()); // getOrCreateStripeCardholder
       virtualCardRepo.findOne.mockResolvedValue(null);
       userRepo.findOne.mockResolvedValue(buildUser());
-      userRepo.save.mockResolvedValue(buildUser({ stripeCardholderId: 'ich_1' }));
+      userRepo.save.mockResolvedValue(
+        buildUser({ stripeCardholderId: 'ich_1' }),
+      );
       stripe.issuing.cardholders.create.mockResolvedValue({ id: 'ich_1' });
       stripe.issuing.cards.create.mockResolvedValue({
         id: 'ic_test_mock',
@@ -154,9 +143,6 @@ describe('CardsService', () => {
 
       const result = await service.createCard(USER_ID);
 
-      expect(kycRepo.findOne).toHaveBeenCalledWith({
-        where: { userId: USER_ID, status: KycStatus.APPROVED },
-      });
       expect(stripe.issuing.cards.create).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'virtual', currency: 'usd' }),
       );
@@ -164,27 +150,35 @@ describe('CardsService', () => {
     });
 
     it('throws ForbiddenException when KYC is not approved', async () => {
-      kycRepo.findOne.mockResolvedValue(null);
-      await expect(service.createCard(USER_ID)).rejects.toThrow(ForbiddenException);
+      userRepo.findOne.mockResolvedValue(
+        buildUser({ kycTier: UserKycTier.NONE }),
+      );
+      await expect(service.createCard(USER_ID)).rejects.toThrow(
+        ForbiddenException,
+      );
     });
 
     it('throws BadRequestException when an active card already exists', async () => {
-      kycRepo.findOne.mockResolvedValue(buildKyc());
+      userRepo.findOne.mockResolvedValue(buildUser());
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
-      await expect(service.createCard(USER_ID)).rejects.toThrow(BadRequestException);
+      await expect(service.createCard(USER_ID)).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('throws NotFoundException when the User row does not exist', async () => {
-      kycRepo.findOne.mockResolvedValue(buildKyc());
       virtualCardRepo.findOne.mockResolvedValue(null);
       userRepo.findOne.mockResolvedValue(null);
-      await expect(service.createCard(USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.createCard(USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('reuses existing Stripe cardholder ID and skips cardholder creation', async () => {
-      kycRepo.findOne.mockResolvedValue(buildKyc());
       virtualCardRepo.findOne.mockResolvedValue(null);
-      userRepo.findOne.mockResolvedValue(buildUser({ stripeCardholderId: 'ich_existing' }));
+      userRepo.findOne.mockResolvedValue(
+        buildUser({ stripeCardholderId: 'ich_existing' }),
+      );
       stripe.issuing.cards.create.mockResolvedValue({
         id: 'ic_new',
         last4: '9999',
@@ -211,7 +205,9 @@ describe('CardsService', () => {
 
       const result = await service.getCards(USER_ID);
 
-      expect(virtualCardRepo.find).toHaveBeenCalledWith({ where: { userId: USER_ID } });
+      expect(virtualCardRepo.find).toHaveBeenCalledWith({
+        where: { userId: USER_ID },
+      });
       expect(result).toHaveLength(2);
     });
 
@@ -233,7 +229,9 @@ describe('CardsService', () => {
 
     it('throws NotFoundException when card is missing or belongs to another user', async () => {
       virtualCardRepo.findOne.mockResolvedValue(null);
-      await expect(service.getCardById(CARD_ID, USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.getCardById(CARD_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -243,7 +241,9 @@ describe('CardsService', () => {
   describe('revealCard', () => {
     it('returns an ephemeral key scoped to the card', async () => {
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
-      stripe.ephemeralKeys.create.mockResolvedValue({ secret: 'ek_live_secret' });
+      stripe.ephemeralKeys.create.mockResolvedValue({
+        secret: 'ek_live_secret',
+      });
 
       const result = await service.revealCard(CARD_ID, USER_ID);
 
@@ -256,7 +256,9 @@ describe('CardsService', () => {
 
     it('throws NotFoundException when card not found', async () => {
       virtualCardRepo.findOne.mockResolvedValue(null);
-      await expect(service.revealCard(CARD_ID, USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.revealCard(CARD_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -267,17 +269,23 @@ describe('CardsService', () => {
     it('sets status to FROZEN and marks the card inactive on Stripe', async () => {
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
       stripe.issuing.cards.update.mockResolvedValue({});
-      virtualCardRepo.save.mockResolvedValue(buildCard({ status: CardStatus.FROZEN }));
+      virtualCardRepo.save.mockResolvedValue(
+        buildCard({ status: CardStatus.FROZEN }),
+      );
 
       const result = await service.freezeCard(CARD_ID, USER_ID);
 
-      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', { status: 'inactive' });
+      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', {
+        status: 'inactive',
+      });
       expect(result.status).toBe(CardStatus.FROZEN);
     });
 
     it('throws NotFoundException for unknown card', async () => {
       virtualCardRepo.findOne.mockResolvedValue(null);
-      await expect(service.freezeCard(CARD_ID, USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.freezeCard(CARD_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -286,19 +294,25 @@ describe('CardsService', () => {
   // -------------------------------------------------------------------------
   describe('unfreezeCard', () => {
     it('sets status to ACTIVE and marks the card active on Stripe', async () => {
-      virtualCardRepo.findOne.mockResolvedValue(buildCard({ status: CardStatus.FROZEN }));
+      virtualCardRepo.findOne.mockResolvedValue(
+        buildCard({ status: CardStatus.FROZEN }),
+      );
       stripe.issuing.cards.update.mockResolvedValue({});
       virtualCardRepo.save.mockResolvedValue(buildCard());
 
       const result = await service.unfreezeCard(CARD_ID, USER_ID);
 
-      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', { status: 'active' });
+      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', {
+        status: 'active',
+      });
       expect(result.status).toBe(CardStatus.ACTIVE);
     });
 
     it('throws NotFoundException for unknown card', async () => {
       virtualCardRepo.findOne.mockResolvedValue(null);
-      await expect(service.unfreezeCard(CARD_ID, USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.unfreezeCard(CARD_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -309,11 +323,15 @@ describe('CardsService', () => {
     it('sets status to CANCELLED and cancels on Stripe', async () => {
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
       stripe.issuing.cards.update.mockResolvedValue({});
-      virtualCardRepo.save.mockResolvedValue(buildCard({ status: CardStatus.CANCELLED }));
+      virtualCardRepo.save.mockResolvedValue(
+        buildCard({ status: CardStatus.CANCELLED }),
+      );
 
       await service.cancelCard(CARD_ID, USER_ID);
 
-      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', { status: 'canceled' });
+      expect(stripe.issuing.cards.update).toHaveBeenCalledWith('ic_test_mock', {
+        status: 'canceled',
+      });
       expect(virtualCardRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({ status: CardStatus.CANCELLED }),
       );
@@ -321,7 +339,9 @@ describe('CardsService', () => {
 
     it('throws NotFoundException for unknown card', async () => {
       virtualCardRepo.findOne.mockResolvedValue(null);
-      await expect(service.cancelCard(CARD_ID, USER_ID)).rejects.toThrow(NotFoundException);
+      await expect(service.cancelCard(CARD_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -362,7 +382,9 @@ describe('CardsService', () => {
   describe('handleStripeWebhook', () => {
     it('throws BadRequestException when webhook secret is not configured', async () => {
       const savedGet = mockConfigService.get;
-      mockConfigService.get = jest.fn().mockReturnValue(null) as typeof savedGet;
+      mockConfigService.get = jest
+        .fn()
+        .mockReturnValue(null) as typeof savedGet;
 
       await expect(
         service.handleStripeWebhook(Buffer.from('{}'), 'sig'),
@@ -383,52 +405,74 @@ describe('CardsService', () => {
     it('declines authorization when card is not found', async () => {
       stripe.webhooks.constructEvent.mockReturnValue({
         type: 'issuing_authorization.request',
-        data: { object: { id: 'auth_1', card: { id: 'ic_unknown' }, amount: 100 } },
+        data: {
+          object: { id: 'auth_1', card: { id: 'ic_unknown' }, amount: 100 },
+        },
       });
       virtualCardRepo.findOne.mockResolvedValue(null);
 
       await service.handleStripeWebhook(Buffer.from('{}'), 'sig');
 
-      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith('auth_1');
+      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith(
+        'auth_1',
+      );
     });
 
     it('declines authorization when user is not found', async () => {
       stripe.webhooks.constructEvent.mockReturnValue({
         type: 'issuing_authorization.request',
-        data: { object: { id: 'auth_2', card: { id: 'ic_test_mock' }, amount: 500 } },
+        data: {
+          object: { id: 'auth_2', card: { id: 'ic_test_mock' }, amount: 500 },
+        },
       });
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
       userRepo.findOne.mockResolvedValue(null);
 
       await service.handleStripeWebhook(Buffer.from('{}'), 'sig');
 
-      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith('auth_2');
+      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith(
+        'auth_2',
+      );
     });
 
     it('approves authorization when user has sufficient USD balance', async () => {
       stripe.webhooks.constructEvent.mockReturnValue({
         type: 'issuing_authorization.request',
-        data: { object: { id: 'auth_3', card: { id: 'ic_test_mock' }, amount: 5000 } }, // $50
+        data: {
+          object: { id: 'auth_3', card: { id: 'ic_test_mock' }, amount: 5000 },
+        }, // $50
       });
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
-      userRepo.findOne.mockResolvedValue(buildUser({ balances: { USD: 1000 } }));
+      userRepo.findOne.mockResolvedValue(
+        buildUser({ balances: { USD: 1000 } }),
+      );
 
       await service.handleStripeWebhook(Buffer.from('{}'), 'sig');
 
-      expect(stripe.issuing.authorizations.approve).toHaveBeenCalledWith('auth_3');
+      expect(stripe.issuing.authorizations.approve).toHaveBeenCalledWith(
+        'auth_3',
+      );
     });
 
     it('declines authorization when balance is insufficient', async () => {
       stripe.webhooks.constructEvent.mockReturnValue({
         type: 'issuing_authorization.request',
-        data: { object: { id: 'auth_4', card: { id: 'ic_test_mock' }, amount: 200000 } }, // $2000
+        data: {
+          object: {
+            id: 'auth_4',
+            card: { id: 'ic_test_mock' },
+            amount: 200000,
+          },
+        }, // $2000
       });
       virtualCardRepo.findOne.mockResolvedValue(buildCard());
       userRepo.findOne.mockResolvedValue(buildUser({ balances: { USD: 500 } }));
 
       await service.handleStripeWebhook(Buffer.from('{}'), 'sig');
 
-      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith('auth_4');
+      expect(stripe.issuing.authorizations.decline).toHaveBeenCalledWith(
+        'auth_4',
+      );
     });
   });
 });

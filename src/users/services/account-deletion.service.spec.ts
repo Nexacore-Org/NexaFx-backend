@@ -8,7 +8,7 @@ import {
 } from '../entities/data-request.entity';
 import { User } from '../user.entity';
 import { RefreshToken } from '../../tokens/refresh-token.entity';
-import { KycRecord } from '../../kyc/entities/kyc.entity';
+import { KYCApplication } from '../../kyc/entities/kyc-application.entity';
 import { Beneficiary } from '../../beneficiaries/entities/beneficiary.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
 import { AuditLog } from '../../audit-logs/entities/audit-log.entity';
@@ -26,11 +26,12 @@ describe('AccountDeletionService', () => {
   const userRepository = { findOne: jest.fn() };
   const transactionRepository = { find: jest.fn(), delete: jest.fn() };
   const notificationRepository = { delete: jest.fn() };
-  const kycRepository = { update: jest.fn() };
+  const kycApplicationRepository = { find: jest.fn().mockResolvedValue([]) };
   const beneficiaryRepository = { update: jest.fn() };
   const auditLogRepository = { delete: jest.fn(), update: jest.fn() };
   const usersService = { findById: jest.fn() };
   const notificationsService = { create: jest.fn() };
+  const storageService = { delete: jest.fn() };
   let queryRunnerMock: any;
   const dataSource = {
     createQueryRunner: jest.fn(),
@@ -45,12 +46,13 @@ describe('AccountDeletionService', () => {
       dataRequestRepository,
       transactionRepository,
       notificationRepository,
-      kycRepository,
+      kycApplicationRepository,
       beneficiaryRepository,
       auditLogRepository,
       usersService,
       notificationsService,
       dataSource,
+      storageService,
       logger: { log: jest.fn(), error: jest.fn(), warn: jest.fn() },
       HARD_DELETE_DAYS: 30,
       AUDIT_LOG_RETENTION_DAYS: 365,
@@ -88,7 +90,9 @@ describe('AccountDeletionService', () => {
         createQueryBuilder: jest.fn(() => deleteQb),
       },
     };
-    (dataSource.createQueryRunner as jest.Mock).mockReturnValue(queryRunnerMock);
+    (dataSource.createQueryRunner as jest.Mock).mockReturnValue(
+      queryRunnerMock,
+    );
   });
 
   describe('requestAccountDeletion', () => {
@@ -146,20 +150,23 @@ describe('AccountDeletionService', () => {
         expect.any(Object),
       );
       // no string table targets used for KYC/refresh token updates
-      const updateTargets = queryRunnerMock.manager.update.mock.calls.map((c: any[]) => c[0]);
+      const updateTargets = queryRunnerMock.manager.update.mock.calls.map(
+        (c: any[]) => c[0],
+      );
       expect(updateTargets).not.toContain('refresh_token');
-      expect(updateTargets).toContain(KycRecord);
       expect(updateTargets).toContain(Beneficiary);
       expect(updateTargets).toContain(Wallet);
 
-      // KYC placeholders are non-null
-      const kycCall = queryRunnerMock.manager.update.mock.calls.find((c: any[]) => c[0] === KycRecord);
-      expect(kycCall[2].documentFrontKey).toBe('deleted');
-      expect(kycCall[2].selfieKey).toBe('deleted');
+      // KYC application rows are deleted outright, not updated with placeholders
+      const deleteCalls = queryRunnerMock.manager.delete.mock.calls;
+      expect(deleteCalls.some((c: any[]) => c[0] === KYCApplication)).toBe(
+        true,
+      );
 
       // no nonexistent rate_alert_price_history deletes
-      const deleteCalls = queryRunnerMock.manager.delete.mock.calls;
-      expect(deleteCalls.some((c: any[]) => c[0] === 'rate_alert_price_history')).toBe(false);
+      expect(
+        deleteCalls.some((c: any[]) => c[0] === 'rate_alert_price_history'),
+      ).toBe(false);
       expect(deleteCalls.some((c: any[]) => c[0] === Notification)).toBe(true);
       expect(deleteCalls.some((c: any[]) => c[0] === 'rate_alerts')).toBe(true);
       expect(deleteCalls.some((c: any[]) => c[0] === User)).toBe(true);
@@ -167,7 +174,10 @@ describe('AccountDeletionService', () => {
       // marks processed request so second run would skip (query filters hardDeletedAt IS NULL)
       expect(qb.andWhere).toHaveBeenCalledWith('dr.hardDeletedAt IS NULL');
       expect(dataRequestRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({ id: 'req-1', hardDeletedAt: expect.any(Date) }),
+        expect.objectContaining({
+          id: 'req-1',
+          hardDeletedAt: expect.any(Date),
+        }),
       );
       expect(queryRunnerMock.commitTransaction).toHaveBeenCalled();
     });

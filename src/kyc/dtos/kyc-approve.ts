@@ -1,5 +1,5 @@
 import { IsEnum, IsOptional, IsString } from 'class-validator';
-import { KycStatus } from '../entities/kyc.entity';
+import { KycStatus } from '../entities/kyc-application.entity';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class ApproveKycDto {

@@ -10,12 +10,11 @@ import {
   cleanDatabase,
 } from '../helpers/db.helper';
 import { resetStripeMock } from '../mocks/stripe.mock';
-import { VirtualCard, CardStatus } from '../../src/cards/entities/virtual-card.entity';
 import {
-  KycRecord,
-  KycStatus,
-  DocumentType,
-} from '../../src/kyc/entities/kyc.entity';
+  VirtualCard,
+  CardStatus,
+} from '../../src/cards/entities/virtual-card.entity';
+import { User, UserKycTier } from '../../src/users/user.entity';
 
 process.env.STRIPE_SECRET_KEY =
   process.env.STRIPE_SECRET_KEY || 'sk_test_cards_e2e';
@@ -56,20 +55,9 @@ describe('Virtual cards (e2e)', () => {
   };
 
   const approveKyc = async (ownerId: string) => {
-    const repo = dataSource.getRepository(KycRecord);
-    await repo.save(
-      repo.create({
-        userId: ownerId,
-        status: KycStatus.APPROVED,
-        fullName: 'Card Holder',
-        dateOfBirth: new Date('1990-01-01'),
-        nationality: 'US',
-        documentType: DocumentType.PASSPORT,
-        documentNumber: 'X1234567',
-        documentFrontKey: 'kyc/front.jpg',
-        selfieKey: 'kyc/selfie.jpg',
-      } as Partial<KycRecord>),
-    );
+    await dataSource
+      .getRepository(User)
+      .update({ id: ownerId }, { kycTier: UserKycTier.STANDARD });
   };
 
   beforeAll(async () => {
@@ -147,9 +135,11 @@ describe('Virtual cards (e2e)', () => {
     const body = res.body?.data ?? res.body;
     expect(body.status).toBe(CardStatus.FROZEN);
 
-    const persisted = await dataSource.getRepository(VirtualCard).findOneByOrFail({
-      id: card.id,
-    });
+    const persisted = await dataSource
+      .getRepository(VirtualCard)
+      .findOneByOrFail({
+        id: card.id,
+      });
     expect(persisted.status).toBe(CardStatus.FROZEN);
   });
 

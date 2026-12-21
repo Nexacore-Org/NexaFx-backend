@@ -5,7 +5,6 @@ import { seedExchangeRates } from './exchange-rate.seeder';
 import { seedBeneficiaries } from './beneficiary.seeder';
 import { seedTransactions } from './transaction.seeder';
 import { seedReferrals } from './referral.seeder';
-import { seedKyc } from './kyc.seeder';
 import { seedFeeConfigs } from '../../fees/seeds/fee-config.seed';
 
 /**
@@ -19,6 +18,5 @@ export async function runAllSeeders(dataSource: DataSource): Promise<void> {
   await seedBeneficiaries(dataSource);
   await seedTransactions(dataSource);
   await seedReferrals(dataSource);
-  await seedKyc(dataSource);
   await seedFeeConfigs(dataSource);
 }

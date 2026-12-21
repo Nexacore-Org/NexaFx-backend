@@ -17,7 +17,10 @@ import { KycEmailService } from './kyc/kyc-email.service';
 import { Repository, DataSource } from 'typeorm';
 import { User, UserKycTier } from './users/user.entity';
 import { KycService } from './kyc/kyc.service';
-import { KycStatus, KycRecord } from './kyc/entities/kyc.entity';
+import {
+  KycStatus,
+  KYCApplication,
+} from './kyc/entities/kyc-application.entity';
 import { FirebaseService } from './firebase/firebase.service';
 import { WebhookService } from './webhooks/services/webhook.service';
 import { STORAGE_SERVICE_TOKEN } from './modules/storage/storage.service';
@@ -626,7 +629,7 @@ describe('I18n Acceptance Criteria', () => {
         findOne: jest
           .fn()
           .mockImplementation(async (entity: any, options: any) => {
-            if (entity === KycRecord) return mockKycRecord;
+            if (entity === KYCApplication) return mockKycRecord;
             if (entity === User) return mockUser;
             return null;
           }),
@@ -661,7 +664,7 @@ describe('I18n Acceptance Criteria', () => {
       const moduleRef = await Test.createTestingModule({
         providers: [
           KycService,
-          { provide: getRepositoryToken(KycRecord), useValue: {} },
+          { provide: getRepositoryToken(KYCApplication), useValue: {} },
           { provide: getRepositoryToken(User), useValue: {} },
           { provide: ConfigService, useValue: { get: jest.fn() } },
           { provide: DataSource, useValue: mockDataSource },
